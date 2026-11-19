@@ -16,6 +16,10 @@ import threading
 
 logger = logging.getLogger(__name__)
 
+# This module wraps OpenAI Whisper in a LiveKit-compatible STT component.
+# The model is loaded once and reused across sessions to reduce startup overhead
+# while still accepting audio buffers for transcription.
+
 
 @dataclass
 class WhisperOptions:
@@ -27,7 +31,11 @@ class WhisperOptions:
 
 _SHARED_MODEL = None
 _MODEL_LOCK = threading.Lock()
+
+
 class WhisperSTT(stt.STT):
+    # A single WhisperModel instance is shared for all STT requests so multiple
+    # agents or sessions do not repeatedly load the same large model into memory.
     def __init__(
         self,
         model: str = "small",
@@ -36,6 +44,8 @@ class WhisperSTT(stt.STT):
         compute_type: str = "int8",
         model_cache_directory: Optional[str] = None,
     ):
+        # Initialize the LiveKit STT contract and then create or reuse the Whisper
+        # model instance according to the configured device and compute settings.
         super().__init__(
             capabilities=stt.STTCapabilities(
                 streaming=False,
@@ -55,7 +65,8 @@ class WhisperSTT(stt.STT):
         self._initialize_model()
 
     def _initialize_model(self):
-
+        # This method implements a simple model cache so the expensive Whisper load
+        # happens only once across instances of the class.
         global _SHARED_MODEL
 
         if _SHARED_MODEL is not None:
@@ -96,6 +107,8 @@ class WhisperSTT(stt.STT):
         
 
     def _sanitize_options(self, language: Optional[str] = None) -> WhisperOptions:
+        # Copy the configured model settings so a call-specific language override
+        # can be applied without mutating the original instance configuration.
         options = dataclasses.replace(self._opts)
         if language:
             options.language = language
@@ -108,6 +121,8 @@ class WhisperSTT(stt.STT):
         language: Optional[str],
         conn_options: APIConnectOptions,
     ) -> stt.SpeechEvent:
+        # Convert the LiveKit audio buffer into WAV bytes, infer the speech text,
+        # and return the final transcription object that LiveKit expects.
         try:
             options = self._sanitize_options(language=language)
 
@@ -159,6 +174,8 @@ class WhisperSTT(stt.STT):
             logger.exception("Whisper STT error: %s", e)
             raise APIConnectionError() from e
     def __del__(self):
+        # Best-effort cleanup for memory pressure after a transcription object is
+        # destroyed, without preventing the shared global model from staying warm.
         global _SHARED_MODEL
 
         gc.collect()

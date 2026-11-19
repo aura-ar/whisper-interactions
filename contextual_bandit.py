@@ -11,6 +11,11 @@ from typing import Any
 
 import numpy as np
 
+# This policy learns which sandwich-nudge combinations are most effective by
+# modeling the interaction between customer context, previous choices, and the
+# action pair selected for the next recommendation.
+# The stored state allows the policy to resume without forgetting previous
+# observations between agent restarts.
 
 NUDGE_TYPES = ("Social Influence", "Warning", "Anchoring")
 SANDWICH_GOALS = ("BLT", "Chicken", "Prawn")
@@ -37,6 +42,10 @@ def reward_for_attempt(
     penalty_per_extra_attempt: float = 0.25,
     penalty_per_unsuccessful_attempt: float = 0.25,
 ) -> float:
+    # Reward feedback is shaped so a successful goal switch is strongest on the
+    # first recommendation and becomes less valuable on later attempts.
+    # Rejections or non-switches are treated as negative signals that discourage
+    # repeated nudges toward the same choice.
     if not 1 <= attempt_number <= MAX_NUDGES:
         raise ValueError(f"attempt_number must be between 1 and {MAX_NUDGES}")
     if switched_to_goal:
@@ -46,6 +55,11 @@ def reward_for_attempt(
 
 class ContextualCombinatorialThompsonSampling:
     """Factorized Thompson sampling with joint reward feedback for action pairs."""
+
+    # The policy keeps a Gaussian posterior over a feature representation that
+    # blends user context, nudge identity, sandwich goal identity, and their pair
+    # interaction. Every time the user responds, the observed reward updates the
+    # posterior so the next recommendation reflects what has been learned.
 
     def __init__(
         self,
@@ -57,6 +71,8 @@ class ContextualCombinatorialThompsonSampling:
         state_path: Path | None = None,
         random_seed: int | None = None,
     ) -> None:
+        # Validate the action space before building the high-dimensional feature
+        # matrix used by the sampling algorithm.
         if not nudge_types or not sandwich_goals:
             raise ValueError("Both action groups must have at least one value")
         if exploration_scale < 0 or prior_precision <= 0:
@@ -70,7 +86,16 @@ class ContextualCombinatorialThompsonSampling:
         self.exploration_scale = exploration_scale
         self.prior_precision = prior_precision
         self._context_dimension = (
-            1 + 2 + 4 + len(sandwich_goals) + 2 + len(nudge_types) + len(sandwich_goals)
+            1
+            + len(nudge_types)
+            + 1
+            + 4
+            + len(sandwich_goals)
+            + 2
+            + MAX_NUDGES * (1 + len(nudge_types) + len(sandwich_goals) + 2)
+            + 3
+            + len(sandwich_goals)
+            + 1
         )
         self.feature_dimension = self._context_dimension * (
             1 + len(nudge_types) + len(sandwich_goals) + len(nudge_types) * len(sandwich_goals)
@@ -87,10 +112,23 @@ class ContextualCombinatorialThompsonSampling:
     def select(
         self,
         context: dict[str, Any],
-        *,
-        excluded_nudges: tuple[str, ...] = (),
-        excluded_goals: tuple[str, ...] = (),
     ) -> BanditDecision:
+        # Build the remaining action candidates and sample from the posterior over
+        # the feature score for each (nudge, sandwich) pair. Past attempts and
+        # the current choice define which actions are no longer eligible.
+        attempt_history = context.get("attempt_history", ())
+        excluded_nudges = {
+            nudge_type
+            for _, nudge_type, _, _ in attempt_history
+        }
+        excluded_goals = {
+            sandwich_goal
+            for _, _, sandwich_goal, _ in attempt_history
+        }
+        previous_choice = context.get("previous_choice")
+        if previous_choice in self.sandwich_goals:
+            excluded_goals.add(previous_choice)
+
         candidates = [
             BanditAction(nudge_type, sandwich_goal)
             for nudge_type in self.nudge_types
@@ -120,6 +158,9 @@ class ContextualCombinatorialThompsonSampling:
         )
 
     def observe(self, decision: BanditDecision, reward: float) -> None:
+        # Learning happens here: the chosen action receives an observed reward, and
+        # that signal is added to the running posterior statistics for future
+        # sampling decisions.
         if not math.isfinite(reward):
             raise ValueError("reward must be finite")
         if decision.action.nudge_type not in self.nudge_types:
@@ -135,6 +176,9 @@ class ContextualCombinatorialThompsonSampling:
             self._save()
 
     def _features(self, context: dict[str, Any], action: BanditAction) -> np.ndarray:
+        # Each action is mapped into a dense feature vector that includes the
+        # customer context plus one-hot encodings for the nudge, the goal, and
+        # the combined effect of both selected together.
         context_features = self._context_features(context)
         nudge_features = np.zeros(len(self.nudge_types), dtype=np.float64)
         goal_features = np.zeros(len(self.sandwich_goals), dtype=np.float64)
@@ -152,15 +196,22 @@ class ContextualCombinatorialThompsonSampling:
         )
 
     def _context_features(self, context: dict[str, Any]) -> np.ndarray:
+        # Context features summarize observable state such as the conversation
+        # attempt, prior choice, successful nudge, and prior attempt outcomes.
         features = np.zeros(self._context_dimension, dtype=np.float64)
         index = 0
 
         features[index] = 1.0
         index += 1
 
-        stage = context.get("stage")
-        features[index + (0 if stage == "sandwich_choice" else 1)] = 1.0
-        index += 2
+        most_recent_success_nudge = context.get("most_recent_success_nudge")
+        success_nudge_index = (
+            self.nudge_types.index(most_recent_success_nudge) + 1
+            if most_recent_success_nudge in self.nudge_types
+            else 0
+        )
+        features[index + success_nudge_index] = 1.0
+        index += len(self.nudge_types) + 1
 
         attempt = context.get("attempt")
         attempt_index = attempt - 1 if attempt in (1, 2, 3) else 3
@@ -176,22 +227,51 @@ class ContextualCombinatorialThompsonSampling:
         features[index + previous_index] = 1.0
         index += len(self.sandwich_goals) + 2
 
-        used_nudges = set(context.get("used_nudges", ()))
-        for nudge_index, nudge in enumerate(self.nudge_types):
-            features[index + nudge_index] = float(nudge in used_nudges)
-        index += len(self.nudge_types)
+        attempt_history = context.get("attempt_history", ())
+        history_slot_dimension = 1 + len(self.nudge_types) + len(self.sandwich_goals) + 2
+        for history_index in range(MAX_NUDGES):
+            if history_index >= len(attempt_history):
+                index += history_slot_dimension
+                continue
 
-        used_goals = set(context.get("used_goals", ()))
-        for goal_index, goal in enumerate(self.sandwich_goals):
-            features[index + goal_index] = float(goal in used_goals)
+            _, nudge_type, sandwich_goal, succeeded = attempt_history[history_index]
+            features[index] = 1.0
+            index += 1
+
+            if nudge_type in self.nudge_types:
+                features[index + self.nudge_types.index(nudge_type)] = 1.0
+            index += len(self.nudge_types)
+
+            if sandwich_goal in self.sandwich_goals:
+                features[index + self.sandwich_goals.index(sandwich_goal)] = 1.0
+            index += len(self.sandwich_goals)
+
+            features[index + (0 if succeeded else 1)] = 1.0
+            index += 2
+
+        nudge_outcomes = ("unknown", "success", "unsuccessful")
+        previous_nudge_outcome = context.get("previous_nudge_outcome")
+        if previous_nudge_outcome not in nudge_outcomes:
+            previous_nudge_outcome = "unknown"
+        features[index + nudge_outcomes.index(previous_nudge_outcome)] = 1.0
+        index += len(nudge_outcomes)
+
+        most_recent_success_target = context.get("most_recent_success_target")
+        success_target_index = (
+            self.sandwich_goals.index(most_recent_success_target) + 1
+            if most_recent_success_target in self.sandwich_goals
+            else 0
+        )
+        features[index + success_target_index] = 1.0
 
         return features
 
     def _save(self) -> None:
+        # The posterior precision matrix and reward feature vector are persisted to
+        # disk so the policy keeps learning across process restarts.
         assert self.state_path is not None
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema_version": 2,
             "nudge_types": self.nudge_types,
             "sandwich_goals": self.sandwich_goals,
             "exploration_scale": self.exploration_scale,
@@ -217,25 +297,26 @@ class ContextualCombinatorialThompsonSampling:
                 os.unlink(temporary_path)
 
     def _load(self) -> None:
+        # Restoring the saved posterior requires matching the schema and action
+        # definitions so an older or incompatible policy state cannot be silently
+        # misused.
         assert self.state_path is not None
         with self.state_path.open(encoding="utf-8") as file:
             payload = json.load(file)
-        if payload.get("schema_version") != 2:
-            raise ValueError(
-                "Saved CCB state uses an older policy format; back it up and "
-                "remove it to initialize the Thompson-sampling policy"
-            )
         if tuple(payload["nudge_types"]) != self.nudge_types:
             raise ValueError("Saved CCB state uses a different nudge action set")
         if tuple(payload["sandwich_goals"]) != self.sandwich_goals:
             raise ValueError("Saved CCB state uses a different sandwich action set")
-        if payload["feature_dimension"] != self.feature_dimension:
-            raise ValueError("Saved CCB state uses a different feature dimension")
         if payload["prior_precision"] != self.prior_precision:
             raise ValueError("Saved CCB state uses a different prior precision")
-        self._precision = np.asarray(payload["precision"], dtype=np.float64)
-        self._reward_features = np.asarray(
-            payload["reward_features"],
-            dtype=np.float64,
-        )
+        if payload["feature_dimension"] != self.feature_dimension:
+            raise ValueError("Saved CCB state has an invalid feature dimension")
+        precision = np.asarray(payload["precision"], dtype=np.float64)
+        reward_features = np.asarray(payload["reward_features"], dtype=np.float64)
+        if precision.shape != (self.feature_dimension, self.feature_dimension):
+            raise ValueError("Saved CCB precision matrix has an invalid shape")
+        if reward_features.shape != (self.feature_dimension,):
+            raise ValueError("Saved CCB reward vector has an invalid shape")
+        self._precision = precision
+        self._reward_features = reward_features
         self.observation_count = int(payload["observation_count"])

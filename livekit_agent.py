@@ -2,6 +2,7 @@
 
 import os
 import asyncio
+import json
 import re
 import httpx
 import openai
@@ -27,12 +28,18 @@ from whisper_plugin import WhisperSTT
 from dotenv import load_dotenv
 from contextual_bandit import (
     MAX_NUDGES,
+    NUDGE_TYPES,
+    SANDWICH_GOALS,
     ContextualCombinatorialThompsonSampling,
     reward_for_attempt,
 )
 
 
 # lms server start and lk agent dev --dev livekit_agent.py
+
+# This file wires a LiveKit voice session to the local LLM and the Whisper STT
+# model. It also coordinates the sandwich-choice policy and the robot bridge that
+# speaks the generated phrases aloud.
 
 load_dotenv(override=True)
 
@@ -52,6 +59,9 @@ ROBOT_INTERRUPT_URL = "http://127.0.0.1:5000/interrupt"
 
 
 def split_ready_phrases(text):
+    # The assistant can generate sentences that are longer than what should be sent
+    # to the robot at once, so this routine splits the text on sentence-ending
+    # punctuation and yields complete phrases for delivery.
     phrases = []
 
     while text:
@@ -76,6 +86,7 @@ def split_ready_phrases(text):
 
 
 async def send_to_robot(text, client):
+    # Forward a completed phrase to the local robot HTTP bridge for playback.
     try:
         response = await client.post(
             ROBOT_BRIDGE_URL,
@@ -91,6 +102,8 @@ async def send_to_robot(text, client):
 
 
 async def send_robot_phrases(queue):
+    # Continuously drain the phrase queue and send each utterance to the robot in
+    # order so the agent speaks naturally without blocking the LLM stream.
     async with httpx.AsyncClient(timeout=60.0) as client:
         while True:
             phrase = await queue.get()
@@ -103,6 +116,8 @@ async def send_robot_phrases(queue):
 
 
 async def interrupt_robot(queue):
+    # When the user starts speaking again, clear any queued robot phrases and send
+    # an interrupt request to stop the current speech output immediately.
     while True:
         try:
             queue.get_nowait()
@@ -120,6 +135,8 @@ async def interrupt_robot(queue):
 
 
 def parse_sandwich_choice(text):
+    # Normalize the incoming text and match it against the known sandwich names so
+    # the flow can decide whether the user selected BLT, Chicken, or Prawn.
     normalized = re.sub(r"[^a-z0-9]+", " ", text.lower())
     matches = [
         sandwich
@@ -152,7 +169,20 @@ ccb_policy = ContextualCombinatorialThompsonSampling(
 
 
 class SustainabilityVoiceAgent(Agent):
-    def __init__(self, robot_queue, policy):
+    # This agent runs the conversational flow: it collects personal details,
+    # transitions into the sandwich menu, and uses the contextual Thompson policy
+    # to choose a nudge only when the user is still deciding among sandwich
+    # options.
+
+    def __init__(
+        self,
+        robot_queue,
+        policy,
+        previous_choice=None,
+        previous_nudge_outcome="unknown",
+        most_recent_success_target=None,
+        most_recent_success_nudge=None,
+    ):
         self.robot_queue = robot_queue
         self.policy = policy
         self._awaiting_sandwich_transition = False
@@ -160,10 +190,20 @@ class SustainabilityVoiceAgent(Agent):
         self._ccb_active = False
         self._ccb_attempt = 0
         self._active_decision = None
-        self._previous_sandwich_choice = None
-        self._initial_sandwich_choice = None
-        self._used_nudges = set()
-        self._used_goals = set()
+        if previous_choice not in SANDWICH_GOALS:
+            previous_choice = None
+        if previous_nudge_outcome not in ("unknown", "success", "unsuccessful"):
+            previous_nudge_outcome = "unknown"
+        if most_recent_success_target not in SANDWICH_GOALS:
+            most_recent_success_target = None
+        if most_recent_success_nudge not in NUDGE_TYPES:
+            most_recent_success_nudge = None
+        self._previous_sandwich_choice = previous_choice
+        self._initial_sandwich_choice = previous_choice
+        self._previous_nudge_outcome = previous_nudge_outcome
+        self._most_recent_success_target = most_recent_success_target
+        self._most_recent_success_nudge = most_recent_success_nudge
+        self._attempt_history = []
         self._pending_policy_prompt = None
         self._awaiting_final_confirmation = False
 
@@ -206,28 +246,22 @@ class SustainabilityVoiceAgent(Agent):
         )
 
     def _select_nudge(self):
+        # Select the next recommended sandwich and nudge type by asking the policy
+        # for the highest-scoring action under the current conversation state.
         context = {
-            "stage": "sandwich_choice",
             "attempt": self._ccb_attempt,
             "previous_choice": self._previous_sandwich_choice,
-            "used_nudges": tuple(sorted(self._used_nudges)),
-            "used_goals": tuple(sorted(self._used_goals)),
+            "attempt_history": tuple(self._attempt_history),
+            "previous_nudge_outcome": self._previous_nudge_outcome,
+            "most_recent_success_target": self._most_recent_success_target,
+            "most_recent_success_nudge": self._most_recent_success_nudge,
         }
-        excluded_goals = set(self._used_goals)
-        if self._previous_sandwich_choice:
-            excluded_goals.add(self._previous_sandwich_choice)
         try:
-            self._active_decision = self.policy.select(
-                context,
-                excluded_nudges=tuple(self._used_nudges),
-                excluded_goals=tuple(excluded_goals),
-            )
+            self._active_decision = self.policy.select(context)
         except ValueError:
             return False
 
         action = self._active_decision.action
-        self._used_nudges.add(action.nudge_type)
-        self._used_goals.add(action.sandwich_goal)
         strategy_guidance = {
             "Social Influence": (
                 "Use social proof only if a verified fact is available; "
@@ -249,15 +283,35 @@ class SustainabilityVoiceAgent(Agent):
             f"{self._ccb_attempt} of {MAX_NUDGES} toward "
             f"{action.sandwich_goal}, using {action.nudge_type}: "
             f"{strategy_guidance} Ask whether they would consider the "
-            "alternative. Keep it optional, respect their choice, and stop "
-            "if they decline."
+            "alternative. Keep it optional and respect their choice. If they "
+            "decline or keep their current choice, record this attempt as "
+            "unsuccessful and offer the next nudge if one is available. Stop "
+            "nudging when they choose the suggested target."
         )
         return True
 
     async def on_user_turn_completed(self, turn_ctx, new_message):
+        # The turn handler advances the conversation state machine: it tracks which
+        # phase of the dialogue is active and updates the contextual bandit based
+        # on the user's choice or refusal.
         if self._awaiting_sandwich_transition and not self._sandwich_flow_entered:
             self._awaiting_sandwich_transition = False
             self._sandwich_flow_entered = True
+            if self._initial_sandwich_choice is not None:
+                self._ccb_active = True
+                self._ccb_attempt = 1
+                self._attempt_history.clear()
+                if not self._select_nudge():
+                    self._ccb_active = False
+                    self._awaiting_final_confirmation = True
+                    self._pending_policy_prompt = (
+                        "No new recommendation is available without repeating "
+                        "a nudge or sandwich. Confirm the participant's "
+                        f"previous choice, {self._initial_sandwich_choice}, "
+                        "and respect their answer."
+                    )
+                return
+
             self._pending_policy_prompt = (
                 "Transition to the sandwich menu and ask what the "
                 "participant would like. Do not recommend a specific "
@@ -282,8 +336,7 @@ class SustainabilityVoiceAgent(Agent):
             self._previous_sandwich_choice = choice
             self._ccb_active = True
             self._ccb_attempt = 1
-            self._used_nudges.clear()
-            self._used_goals.clear()
+            self._attempt_history.clear()
             if not self._select_nudge():
                 self._ccb_active = False
                 self._awaiting_final_confirmation = True
@@ -301,27 +354,13 @@ class SustainabilityVoiceAgent(Agent):
         choice = parse_sandwich_choice(text)
         decision = self._active_decision
         refused = re.search(
-            r"\b(no thanks|not interested|i do not want|i don't want|"
+            r"\b(no thanks|no|not interested|i do not want|i don't want|"
             r"keep my choice)\b",
             text.lower(),
         )
 
-        if refused:
-            self.policy.observe(
-                decision,
-                reward_for_attempt(
-                    switched_to_goal=False,
-                    attempt_number=self._ccb_attempt,
-                ),
-            )
-            if choice is not None and self._initial_sandwich_choice is None:
-                self._initial_sandwich_choice = choice
-            self._ccb_active = False
-            self._pending_policy_prompt = (
-                "Respect the participant's refusal, acknowledge their "
-                "choice, and end the conversation without another nudge."
-            )
-            return
+        if refused and choice is None:
+            choice = self._previous_sandwich_choice
 
         if choice is None:
             return
@@ -332,6 +371,9 @@ class SustainabilityVoiceAgent(Agent):
             and choice != previous_choice
             and choice == decision.action.sandwich_goal
         )
+        attempt_succeeded = switched_to_goal or (
+            previous_choice is None and choice == decision.action.sandwich_goal
+        )
         reward = (
             0.0
             if previous_choice is None and choice == decision.action.sandwich_goal
@@ -341,13 +383,25 @@ class SustainabilityVoiceAgent(Agent):
             )
         )
         self.policy.observe(decision, reward)
+        self._previous_nudge_outcome = (
+            "success" if attempt_succeeded else "unsuccessful"
+        )
+        if attempt_succeeded:
+            self._most_recent_success_target = decision.action.sandwich_goal
+            self._most_recent_success_nudge = decision.action.nudge_type
+        self._attempt_history.append(
+            (
+                self._ccb_attempt,
+                decision.action.nudge_type,
+                decision.action.sandwich_goal,
+                attempt_succeeded,
+            )
+        )
 
         if previous_choice is None:
             self._initial_sandwich_choice = choice
 
-        if switched_to_goal or (
-            previous_choice is None and choice == decision.action.sandwich_goal
-        ):
+        if attempt_succeeded:
             self._ccb_active = False
             return
 
@@ -374,6 +428,8 @@ class SustainabilityVoiceAgent(Agent):
             )
 
     async def llm_node(self, chat_ctx, tools, model_settings):
+        # Stream the model output in sentence-sized chunks so the robot can speak
+        # naturally while preserving the conversation state for later decisions.
         buffered_text = ""
         assistant_text = ""
         prompt_ctx = chat_ctx
@@ -433,13 +489,43 @@ server = AgentServer(
 
 @server.rtc_session()
 async def entrypoint(ctx: JobContext):
-
+    # The LiveKit entrypoint establishes the audio session, connects the STT+
+    # LLM stack, and persists transcript logs when the session ends.
     await ctx.connect(
         auto_subscribe=AutoSubscribe.AUDIO_ONLY
     )
 
     participant = await ctx.wait_for_participant()
     print(f"Participant joined: {participant.identity}")
+    try:
+        participant_metadata = json.loads(participant.metadata or "{}")
+    except (json.JSONDecodeError, TypeError):
+        participant_metadata = {}
+    if not isinstance(participant_metadata, dict):
+        participant_metadata = {}
+    previous_choice = participant_metadata.get("previous_choice")
+    if previous_choice not in SANDWICH_GOALS:
+        previous_choice = None
+    previous_nudge_outcome = participant_metadata.get("previous_nudge_outcome")
+    if previous_nudge_outcome not in ("unknown", "success", "unsuccessful"):
+        previous_nudge_outcome = "unknown"
+    most_recent_success_target = participant_metadata.get(
+        "most_recent_success_target"
+    )
+    if most_recent_success_target not in SANDWICH_GOALS:
+        most_recent_success_target = None
+    most_recent_success_nudge = participant_metadata.get(
+        "most_recent_success_nudge"
+    )
+    if most_recent_success_nudge not in NUDGE_TYPES:
+        most_recent_success_nudge = None
+    print(
+        "Participant previous context:",
+        previous_choice,
+        previous_nudge_outcome,
+        most_recent_success_target,
+        most_recent_success_nudge,
+    )
 
     def on_track_subscribed(track, publication, participant):
         print(
@@ -490,10 +576,21 @@ async def entrypoint(ctx: JobContext):
     )
 
     txt_path = transcript_dir / f"session_{timestamp}.txt"
+    summary_path = transcript_dir / f"session_{timestamp}.json"
+    agent = SustainabilityVoiceAgent(
+        robot_queue,
+        ccb_policy,
+        previous_choice=previous_choice,
+        previous_nudge_outcome=previous_nudge_outcome,
+        most_recent_success_target=most_recent_success_target,
+        most_recent_success_nudge=most_recent_success_nudge,
+    )
 
     transcript_saved = False
 
     def save_transcript():
+        # Copy the current session history into a timestamped transcript file so
+        # each conversation can be reviewed after the room closes.
         nonlocal transcript_saved
 
         if transcript_saved:
@@ -527,9 +624,51 @@ async def entrypoint(ctx: JobContext):
                         f"{speaker}: {text.strip()}\n\n"
                     )
 
+            final_choice = agent._previous_sandwich_choice
+            if agent._attempt_history and agent._attempt_history[-1][3]:
+                final_choice = agent._attempt_history[-1][2]
+
+            summary = {
+                "participant_identity": participant.identity,
+                "starting_context": {
+                    "previous_choice": previous_choice,
+                    "previous_nudge_outcome": previous_nudge_outcome,
+                    "most_recent_success_target": most_recent_success_target,
+                    "most_recent_success_nudge": most_recent_success_nudge,
+                },
+                "initial_choice": agent._initial_sandwich_choice,
+                "final_choice": final_choice,
+                "previous_nudge_outcome": agent._previous_nudge_outcome,
+                "most_recent_success_target": agent._most_recent_success_target,
+                "most_recent_success_nudge": agent._most_recent_success_nudge,
+                "attempt_history": [
+                    {
+                        "attempt": attempt_number,
+                        "nudge_type": nudge_type,
+                        "sandwich_goal": sandwich_goal,
+                        "succeeded": succeeded,
+                    }
+                    for (
+                        attempt_number,
+                        nudge_type,
+                        sandwich_goal,
+                        succeeded,
+                    ) in agent._attempt_history
+                ],
+                "next_session_context": {
+                    "previous_choice": final_choice,
+                    "previous_nudge_outcome": agent._previous_nudge_outcome,
+                    "most_recent_success_target": agent._most_recent_success_target,
+                    "most_recent_success_nudge": agent._most_recent_success_nudge,
+                },
+            }
+            with open(summary_path, "w", encoding="utf-8") as file:
+                json.dump(summary, file, indent=2)
+
             transcript_saved = True
 
             print("Conversation saved to:", txt_path)
+            print("Interaction summary saved to:", summary_path)
 
         except Exception as e:
             print("ERROR saving transcript:", e)
@@ -553,7 +692,7 @@ async def entrypoint(ctx: JobContext):
 
     await session.start(
         room=ctx.room,
-        agent=SustainabilityVoiceAgent(robot_queue, ccb_policy),
+        agent=agent,
         room_options=room_io.RoomOptions(
             audio_input=True,
             audio_output=False,
