@@ -23,22 +23,29 @@ User Speech
 
 ## Experimental CCB
 
-The project implements a factorized contextual combinatorial Thompson sampler
-in `contextual_bandit.py`. The agent first asks for the participant's initial
-sandwich choice. Before each follow-up nudge it selects one nudge and one
-sandwich goal as a joint action. Its posterior has separate context-dependent
-effects for each nudge, each goal, and their pair; the observed joint reward
-updates all three blocks. A switch to the selected goal is rewarded and ends
-the sequence immediately. Previously used nudges and goals, plus the
-participant's current choice, are excluded from later selections in that
-interaction.
+The project implements contextual linear Thompson sampling in
+`contextual_bandit.py`. Each attempt receives a numeric reward equal to the
+change in sandwich rank from the participant's previous choice. The configured
+order from lowest to highest is Prawn Mayo, Cheese & Red Onion, Chicken & Bacon,
+Egg & Watercress, BLT, corresponding to the requested best-to-worst order:
+BLT, Egg & Watercress, Chicken & Bacon, Cheese & Red Onion, Prawn Mayo.
+Positive reward means movement toward BLT.
+A Gaussian linear reward model uses the initial and
+current choices, joint nudge-goal action, attempt number, previous rank change,
+and ordered attempt history. The agent stops nudging after any positive rank
+change and continues after no change or a negative change, up to three
+attempts. Thompson sampling draws model parameters from the Gaussian posterior
+and selects the action with the highest sampled expected rank-change reward.
+Nudges and goals may repeat across attempts, and the participant's current
+choice is tracked as context.
 
 The sample action groups are Social Influence, Warning, and Anchoring; and
-BLT, Chicken, and Prawn. The provisional reward is `+1.0` when the participant
-switches to the selected goal after the first nudge, decreasing by `0.25` for
-each later successful attempt. An unsuccessful nudge receives `-0.25`; a
-choice that already matches the goal receives `0`. The learned posterior is
-stored locally in `.ccb_state.json`.
+BLT, Egg & Watercress, Chicken & Bacon, Cheese & Red Onion, Prawn Mayo. The model uses a standard-normal coefficient prior
+(`prior_precision=1.0`) and unit reward-noise variance. It stores structured
+attempt contexts, actions, and rank-change rewards locally in
+`.ccb_rank_difference_state.json`, separate from the previous binary model
+state. It does not store raw transcript text or include participant-level
+random effects.
 
 This is a prototype: it recognizes sandwich choices by matching those sample
 names in the transcript and enters the flow after the agent asks about weekend

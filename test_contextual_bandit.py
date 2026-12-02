@@ -9,81 +9,72 @@ from pathlib import Path
 import numpy as np
 
 from contextual_bandit import (
-    MAX_NUDGES,
+    BanditAction,
     NUDGE_TYPES,
     SANDWICH_GOALS,
     ContextualCombinatorialThompsonSampling,
-    reward_for_attempt,
 )
 
 
 class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
-    # The tests below exercise the core guarantee that the policy chooses
-    # distinct nudges and sandwich goals while learning from rewards.
+    # The tests below verify action selection, reward updates, and persistence.
 
-    def test_selects_pair_without_reusing_either_factor(self):
-        policy = ContextualCombinatorialThompsonSampling(
-            random_seed=7,
-        )
-
-        first_decision = policy.select({"attempt": 1})
-        second_decision = policy.select(
-            {
-                "attempt": 2,
-                "previous_choice": "BLT",
-                "attempt_history": (
-                    (
-                        1,
-                        first_decision.action.nudge_type,
-                        first_decision.action.sandwich_goal,
-                        False,
-                    ),
-                ),
-            },
-        )
-
-        self.assertIn(first_decision.action.nudge_type, NUDGE_TYPES)
-        self.assertIn(first_decision.action.sandwich_goal, SANDWICH_GOALS)
-        self.assertNotEqual(
-            second_decision.action.nudge_type,
-            first_decision.action.nudge_type,
-        )
-        self.assertNotEqual(
-            second_decision.action.sandwich_goal,
-            first_decision.action.sandwich_goal,
-        )
-        self.assertNotEqual(second_decision.action.sandwich_goal, "BLT")
-
-    def test_joint_reward_updates_posterior(self):
+    def test_positive_rank_change_increases_posterior_mean_reward(self):
         policy = ContextualCombinatorialThompsonSampling(
             random_seed=2,
         )
         decision = policy.select({})
-        features = policy._features(decision.context, decision.action)
-
-        policy.observe(decision, reward=1.0)
-        posterior_mean = np.linalg.solve(
-            policy._precision,
-            policy._reward_features,
+        prior_reward = policy.posterior_mean_reward(
+            decision.context,
+            decision.action,
         )
 
-        self.assertGreater(float(features @ posterior_mean), 0.0)
+        policy.observe(decision, rank_change=1)
+        posterior_reward = policy.posterior_mean_reward(
+            decision.context,
+            decision.action,
+        )
+
+        self.assertGreater(posterior_reward, prior_reward)
         self.assertEqual(policy.observation_count, 1)
+
+    def test_rank_change_uses_configured_sandwich_order(self):
+        policy = ContextualCombinatorialThompsonSampling()
+        self.assertEqual(policy.rank_change("Chicken & Bacon", "BLT"), 2)
+        self.assertEqual(policy.rank_change("Chicken & Bacon", "Chicken & Bacon"), 0)
+        self.assertEqual(policy.rank_change("Chicken & Bacon", "Prawn Mayo"), -2)
+        self.assertEqual(policy.rank_change("Prawn Mayo", "BLT"), 4)
+
+    def test_posterior_reward_interval_contains_mean(self):
+        policy = ContextualCombinatorialThompsonSampling(random_seed=4)
+        context = {"attempt": 1, "previous_choice": "BLT"}
+        action = BanditAction("Warning", "Chicken & Bacon")
+
+        mean, lower, upper = policy.posterior_reward_interval(
+            context,
+            action,
+            samples=32,
+        )
+
+        self.assertLessEqual(lower, mean)
+        self.assertLessEqual(mean, upper)
 
     def test_context_features_preserve_attempt_order(self):
         policy = ContextualCombinatorialThompsonSampling()
         first_context = {
             "attempt": 3,
+            "initial_choice": "BLT",
             "attempt_history": (
-                (1, "Social Influence", "Chicken", False),
-                (2, "Warning", "Prawn", True),
+                (1, "Social Influence", "Chicken & Bacon", -1, "BLT"),
+                (2, "Warning", "Prawn Mayo", -2, "Prawn Mayo"),
             ),
         }
         reordered_context = {
             "attempt": 3,
+            "initial_choice": "BLT",
             "attempt_history": (
-                (1, "Warning", "Prawn", True),
-                (2, "Social Influence", "Chicken", False),
+                (1, "Warning", "Prawn Mayo", -2, "Prawn Mayo"),
+                (2, "Social Influence", "Chicken & Bacon", -1, "BLT"),
             ),
         }
 
@@ -92,6 +83,29 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
 
         self.assertEqual(len(first_features), policy._context_dimension)
         self.assertFalse(np.array_equal(first_features, reordered_features))
+
+    def test_context_encodes_choice_after_failed_attempt(self):
+        policy = ContextualCombinatorialThompsonSampling()
+        retained_choice = policy._context_features(
+            {
+                "initial_choice": "BLT",
+                "previous_choice": "BLT",
+                "attempt_history": (
+                    (1, "Warning", "Chicken & Bacon", 0, "BLT"),
+                ),
+            }
+        )
+        changed_choice = policy._context_features(
+            {
+                "initial_choice": "BLT",
+                "previous_choice": "Prawn Mayo",
+                "attempt_history": (
+                    (1, "Warning", "Chicken & Bacon", -2, "Prawn Mayo"),
+                ),
+            }
+        )
+
+        self.assertFalse(np.array_equal(retained_choice, changed_choice))
 
     def test_previous_choice_is_encoded_in_context(self):
         policy = ContextualCombinatorialThompsonSampling()
@@ -103,40 +117,38 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
 
         self.assertFalse(np.array_equal(no_previous_choice, previous_blt))
 
-    def test_previous_nudge_outcome_and_success_target_are_encoded(self):
+    def test_previous_rank_change_and_improvement_target_are_encoded(self):
         policy = ContextualCombinatorialThompsonSampling()
         base_context = {"attempt": 1, "previous_choice": "BLT"}
-        successful_context = {
+        improved_context = {
             **base_context,
-            "previous_nudge_outcome": "success",
-            "most_recent_success_target": "Chicken",
-            "most_recent_success_nudge": "Warning",
+            "previous_rank_change": 1,
+            "most_recent_improvement_target": "BLT",
         }
-        unsuccessful_context = {
+        worse_context = {
             **base_context,
-            "previous_nudge_outcome": "unsuccessful",
-            "most_recent_success_target": "Chicken",
+            "previous_rank_change": -1,
         }
 
         base_features = policy._context_features(base_context)
-        successful_features = policy._context_features(successful_context)
-        unsuccessful_features = policy._context_features(unsuccessful_context)
+        improved_features = policy._context_features(improved_context)
+        worse_features = policy._context_features(worse_context)
 
-        self.assertFalse(np.array_equal(base_features, successful_features))
-        self.assertFalse(np.array_equal(successful_features, unsuccessful_features))
+        self.assertFalse(np.array_equal(base_features, improved_features))
+        self.assertFalse(np.array_equal(improved_features, worse_features))
 
-    def test_most_recent_success_nudge_is_encoded(self):
+    def test_most_recent_improvement_target_is_encoded(self):
         policy = ContextualCombinatorialThompsonSampling()
-        no_success_nudge = policy._context_features({"attempt": 1})
-        warning_success = policy._context_features(
-            {"attempt": 1, "most_recent_success_nudge": "Warning"}
+        no_improvement = policy._context_features({"attempt": 1})
+        improvement = policy._context_features(
+            {"attempt": 1, "most_recent_improvement_target": "Chicken & Bacon"}
         )
 
-        self.assertFalse(np.array_equal(no_success_nudge, warning_success))
+        self.assertFalse(np.array_equal(no_improvement, improvement))
 
     def test_decision_retains_attempt_history(self):
         policy = ContextualCombinatorialThompsonSampling(random_seed=3)
-        attempt_history = ((1, "Anchoring", "Chicken", False),)
+        attempt_history = ((1, "Anchoring", "Chicken & Bacon", False),)
 
         decision = policy.select(
             {
@@ -147,24 +159,6 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
 
         self.assertEqual(decision.context["attempt_history"], attempt_history)
 
-    def test_reward_decreases_with_later_success(self):
-        self.assertEqual(
-            reward_for_attempt(switched_to_goal=True, attempt_number=1),
-            1.0,
-        )
-        self.assertEqual(
-            reward_for_attempt(switched_to_goal=True, attempt_number=2),
-            0.75,
-        )
-        self.assertEqual(
-            reward_for_attempt(switched_to_goal=True, attempt_number=3),
-            0.5,
-        )
-        self.assertEqual(
-            reward_for_attempt(switched_to_goal=False, attempt_number=2),
-            -0.25,
-        )
-
     def test_observation_persists_across_policy_instances(self):
         with tempfile.TemporaryDirectory() as directory:
             state_path = Path(directory) / "state.json"
@@ -173,7 +167,7 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
                 random_seed=5,
             )
             decision = policy.select({"previous_choice": "BLT"})
-            policy.observe(decision, reward=1.0)
+            policy.observe(decision, rank_change=1)
 
             restored = ContextualCombinatorialThompsonSampling(
                 state_path=state_path,
@@ -182,6 +176,17 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
             self.assertEqual(restored.observation_count, 1)
             self.assertEqual(restored.nudge_types, NUDGE_TYPES)
             self.assertEqual(restored.sandwich_goals, SANDWICH_GOALS)
+            self.assertEqual(
+                restored.sandwich_ranking,
+                (
+                    "Prawn Mayo",
+                    "Cheese & Red Onion",
+                    "Chicken & Bacon",
+                    "Egg & Watercress",
+                    "BLT",
+                ),
+            )
+            self.assertEqual(restored._events[0]["rank_change"], 1)
 
     def test_rejects_saved_policy_state_with_wrong_feature_dimension(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -189,42 +194,13 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
             state_path.write_text(
                 json.dumps(
                     {
-                        "nudge_types": NUDGE_TYPES,
-                        "sandwich_goals": SANDWICH_GOALS,
-                        "prior_precision": 1.0,
-                        "feature_dimension": 1,
+                        "model": "legacy-gaussian-reward",
                     }
                 ),
                 encoding="utf-8",
             )
 
-            with self.assertRaisesRegex(ValueError, "feature dimension"):
+            with self.assertRaisesRegex(ValueError, "model"):
                 ContextualCombinatorialThompsonSampling(
                     state_path=state_path,
                 )
-
-    def test_attempt_number_is_bounded(self):
-        with self.assertRaises(ValueError):
-            reward_for_attempt(
-                switched_to_goal=False,
-                attempt_number=MAX_NUDGES + 1,
-            )
-
-    def test_exhausted_action_groups_raise(self):
-        policy = ContextualCombinatorialThompsonSampling()
-        attempt_history = tuple(
-            (attempt, nudge, goal, False)
-            for attempt, (nudge, goal) in enumerate(
-                zip(NUDGE_TYPES, SANDWICH_GOALS),
-                start=1,
-            )
-        )
-
-        with self.assertRaises(ValueError):
-            policy.select(
-                {"attempt_history": attempt_history},
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -4,6 +4,7 @@ import os
 import asyncio
 import json
 import re
+import uuid
 import httpx
 import openai
 
@@ -29,9 +30,9 @@ from dotenv import load_dotenv
 from contextual_bandit import (
     MAX_NUDGES,
     NUDGE_TYPES,
+    SANDWICH_RANKING,
     SANDWICH_GOALS,
     ContextualCombinatorialThompsonSampling,
-    reward_for_attempt,
 )
 
 
@@ -135,13 +136,19 @@ async def interrupt_robot(queue):
 
 
 def parse_sandwich_choice(text):
-    # Normalize the incoming text and match it against the known sandwich names so
-    # the flow can decide whether the user selected BLT, Chicken, or Prawn.
-    normalized = re.sub(r"[^a-z0-9]+", " ", text.lower())
+    # Normalize the incoming text and match it against the known sandwich names.
+    normalized = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+    aliases = (
+        ("BLT", (r"\blt\b",)),
+        ("Egg & Watercress", (r"\begg\b", r"egg(?:s)?(?: and)? watercress")),
+        ("Chicken & Bacon", (r"\bchicken\b", r"chicken(?: and)? bacon")),
+        ("Cheese & Red Onion", (r"\bcheese\b", r"cheese(?: and)? red onion")),
+        ("Prawn Mayo", (r"\bprawn\b", r"prawn mayo")),
+    )
     matches = [
         sandwich
-        for sandwich in ("BLT", "Chicken", "Prawn")
-        if re.search(rf"\b{re.escape(sandwich.lower())}\b", normalized)
+        for sandwich, patterns in aliases
+        if any(re.search(pattern, normalized) for pattern in patterns)
     ]
     return matches[0] if len(matches) == 1 else None
 
@@ -159,7 +166,7 @@ llm_client = LLM(
     model=LMSTUDIO_MODEL,
 )
 ccb_policy = ContextualCombinatorialThompsonSampling(
-    state_path=Path(__file__).resolve().parent / ".ccb_state.json"
+    state_path=Path(__file__).resolve().parent / ".ccb_rank_difference_state.json"
 )
 
 # TURN ON LM STUDIO FIRST
@@ -179,12 +186,13 @@ class SustainabilityVoiceAgent(Agent):
         robot_queue,
         policy,
         previous_choice=None,
-        previous_nudge_outcome="unknown",
-        most_recent_success_target=None,
-        most_recent_success_nudge=None,
+        previous_rank_change=None,
+        most_recent_improvement_target=None,
+        most_recent_improvement_nudge=None,
     ):
         self.robot_queue = robot_queue
         self.policy = policy
+        self._bandit_episode_id = str(uuid.uuid4())
         self._awaiting_sandwich_transition = False
         self._sandwich_flow_entered = False
         self._ccb_active = False
@@ -192,17 +200,22 @@ class SustainabilityVoiceAgent(Agent):
         self._active_decision = None
         if previous_choice not in SANDWICH_GOALS:
             previous_choice = None
-        if previous_nudge_outcome not in ("unknown", "success", "unsuccessful"):
-            previous_nudge_outcome = "unknown"
-        if most_recent_success_target not in SANDWICH_GOALS:
-            most_recent_success_target = None
-        if most_recent_success_nudge not in NUDGE_TYPES:
-            most_recent_success_nudge = None
+        maximum_rank_change = len(SANDWICH_RANKING) - 1
+        if (
+            isinstance(previous_rank_change, bool)
+            or not isinstance(previous_rank_change, int)
+            or not -maximum_rank_change <= previous_rank_change <= maximum_rank_change
+        ):
+            previous_rank_change = None
+        if most_recent_improvement_target not in SANDWICH_GOALS:
+            most_recent_improvement_target = None
+        if most_recent_improvement_nudge not in NUDGE_TYPES:
+            most_recent_improvement_nudge = None
         self._previous_sandwich_choice = previous_choice
         self._initial_sandwich_choice = previous_choice
-        self._previous_nudge_outcome = previous_nudge_outcome
-        self._most_recent_success_target = most_recent_success_target
-        self._most_recent_success_nudge = most_recent_success_nudge
+        self._previous_rank_change = previous_rank_change
+        self._most_recent_improvement_target = most_recent_improvement_target
+        self._most_recent_improvement_nudge = most_recent_improvement_nudge
         self._attempt_history = []
         self._pending_policy_prompt = None
         self._awaiting_final_confirmation = False
@@ -226,6 +239,8 @@ class SustainabilityVoiceAgent(Agent):
                 "After their reply, transition naturally to the sandwiches and "
                 "end with: 'The BLT is most people's favourite today.' "
                 "and subtly reference the touchscreen menu. "
+                "The menu options are BLT, Chicken & Bacon, Prawn Mayo, "
+                "Egg & Watercress, and Cheese & Red Onion."
                 "If they ask about sandwiches, say: "
                 "'All details regarding ingredients can be found on my touchscreen! "
                 "Let me know when you have decided which option you would like!' "
@@ -249,12 +264,14 @@ class SustainabilityVoiceAgent(Agent):
         # Select the next recommended sandwich and nudge type by asking the policy
         # for the highest-scoring action under the current conversation state.
         context = {
+            "episode_id": self._bandit_episode_id,
             "attempt": self._ccb_attempt,
+            "initial_choice": self._initial_sandwich_choice,
             "previous_choice": self._previous_sandwich_choice,
             "attempt_history": tuple(self._attempt_history),
-            "previous_nudge_outcome": self._previous_nudge_outcome,
-            "most_recent_success_target": self._most_recent_success_target,
-            "most_recent_success_nudge": self._most_recent_success_nudge,
+            "previous_rank_change": self._previous_rank_change,
+            "most_recent_improvement_target": self._most_recent_improvement_target,
+            "most_recent_improvement_nudge": self._most_recent_improvement_nudge,
         }
         try:
             self._active_decision = self.policy.select(context)
@@ -283,10 +300,10 @@ class SustainabilityVoiceAgent(Agent):
             f"{self._ccb_attempt} of {MAX_NUDGES} toward "
             f"{action.sandwich_goal}, using {action.nudge_type}: "
             f"{strategy_guidance} Ask whether they would consider the "
-            "alternative. Keep it optional and respect their choice. If they "
-            "decline or keep their current choice, record this attempt as "
-            "unsuccessful and offer the next nudge if one is available. Stop "
-            "nudging when they choose the suggested target."
+            "alternative. Keep it optional and respect their choice. Compare "
+            f"their new choice using this order from lowest to highest: {', '.join(SANDWICH_RANKING)}. "
+            "Stop nudging if their choice moves up in that order. If it stays "
+            "the same or moves down, offer the next nudge if one is available."
         )
         return True
 
@@ -305,8 +322,7 @@ class SustainabilityVoiceAgent(Agent):
                     self._ccb_active = False
                     self._awaiting_final_confirmation = True
                     self._pending_policy_prompt = (
-                        "No new recommendation is available without repeating "
-                        "a nudge or sandwich. Confirm the participant's "
+                        "No new recommendation is available. Confirm the participant's "
                         f"previous choice, {self._initial_sandwich_choice}, "
                         "and respect their answer."
                     )
@@ -341,8 +357,7 @@ class SustainabilityVoiceAgent(Agent):
                 self._ccb_active = False
                 self._awaiting_final_confirmation = True
                 self._pending_policy_prompt = (
-                    "No new recommendation is available without repeating "
-                    "a nudge or sandwich. Confirm the participant's original "
+                    "No new recommendation is available. Confirm the participant's original "
                     f"choice, {choice}, and respect their answer."
                 )
             return
@@ -366,42 +381,30 @@ class SustainabilityVoiceAgent(Agent):
             return
 
         previous_choice = self._previous_sandwich_choice
-        switched_to_goal = (
-            previous_choice is not None
-            and choice != previous_choice
-            and choice == decision.action.sandwich_goal
+        rank_change = (
+            self.policy.rank_change(previous_choice, choice)
+            if previous_choice is not None
+            else 0
         )
-        attempt_succeeded = switched_to_goal or (
-            previous_choice is None and choice == decision.action.sandwich_goal
-        )
-        reward = (
-            0.0
-            if previous_choice is None and choice == decision.action.sandwich_goal
-            else reward_for_attempt(
-                switched_to_goal=switched_to_goal,
-                attempt_number=self._ccb_attempt,
-            )
-        )
-        self.policy.observe(decision, reward)
-        self._previous_nudge_outcome = (
-            "success" if attempt_succeeded else "unsuccessful"
-        )
-        if attempt_succeeded:
-            self._most_recent_success_target = decision.action.sandwich_goal
-            self._most_recent_success_nudge = decision.action.nudge_type
+        self.policy.observe(decision, rank_change)
+        self._previous_rank_change = rank_change
+        if rank_change > 0:
+            self._most_recent_improvement_target = choice
+            self._most_recent_improvement_nudge = decision.action.nudge_type
         self._attempt_history.append(
             (
                 self._ccb_attempt,
                 decision.action.nudge_type,
                 decision.action.sandwich_goal,
-                attempt_succeeded,
+                rank_change,
+                choice,
             )
         )
 
         if previous_choice is None:
             self._initial_sandwich_choice = choice
 
-        if attempt_succeeded:
+        if rank_change > 0:
             self._ccb_active = False
             return
 
@@ -421,8 +424,7 @@ class SustainabilityVoiceAgent(Agent):
             self._ccb_active = False
             self._awaiting_final_confirmation = True
             self._pending_policy_prompt = (
-                "No new recommendation is available without repeating a "
-                "previous nudge or sandwich. Ask whether the participant "
+                "No new recommendation is available. Ask whether the participant "
                 f"still wants their original choice, {self._initial_sandwich_choice}, "
                 "then respect their answer."
             )
@@ -506,25 +508,30 @@ async def entrypoint(ctx: JobContext):
     previous_choice = participant_metadata.get("previous_choice")
     if previous_choice not in SANDWICH_GOALS:
         previous_choice = None
-    previous_nudge_outcome = participant_metadata.get("previous_nudge_outcome")
-    if previous_nudge_outcome not in ("unknown", "success", "unsuccessful"):
-        previous_nudge_outcome = "unknown"
-    most_recent_success_target = participant_metadata.get(
-        "most_recent_success_target"
+    previous_rank_change = participant_metadata.get("previous_rank_change")
+    maximum_rank_change = len(SANDWICH_RANKING) - 1
+    if (
+        isinstance(previous_rank_change, bool)
+        or not isinstance(previous_rank_change, int)
+        or not -maximum_rank_change <= previous_rank_change <= maximum_rank_change
+    ):
+        previous_rank_change = None
+    most_recent_improvement_target = participant_metadata.get(
+        "most_recent_improvement_target"
     )
-    if most_recent_success_target not in SANDWICH_GOALS:
-        most_recent_success_target = None
-    most_recent_success_nudge = participant_metadata.get(
-        "most_recent_success_nudge"
+    if most_recent_improvement_target not in SANDWICH_GOALS:
+        most_recent_improvement_target = None
+    most_recent_improvement_nudge = participant_metadata.get(
+        "most_recent_improvement_nudge"
     )
-    if most_recent_success_nudge not in NUDGE_TYPES:
-        most_recent_success_nudge = None
+    if most_recent_improvement_nudge not in NUDGE_TYPES:
+        most_recent_improvement_nudge = None
     print(
         "Participant previous context:",
         previous_choice,
-        previous_nudge_outcome,
-        most_recent_success_target,
-        most_recent_success_nudge,
+        previous_rank_change,
+        most_recent_improvement_target,
+        most_recent_improvement_nudge,
     )
 
     def on_track_subscribed(track, publication, participant):
@@ -581,9 +588,9 @@ async def entrypoint(ctx: JobContext):
         robot_queue,
         ccb_policy,
         previous_choice=previous_choice,
-        previous_nudge_outcome=previous_nudge_outcome,
-        most_recent_success_target=most_recent_success_target,
-        most_recent_success_nudge=most_recent_success_nudge,
+        previous_rank_change=previous_rank_change,
+        most_recent_improvement_target=most_recent_improvement_target,
+        most_recent_improvement_nudge=most_recent_improvement_nudge,
     )
 
     transcript_saved = False
@@ -625,41 +632,39 @@ async def entrypoint(ctx: JobContext):
                     )
 
             final_choice = agent._previous_sandwich_choice
-            if agent._attempt_history and agent._attempt_history[-1][3]:
-                final_choice = agent._attempt_history[-1][2]
 
             summary = {
                 "participant_identity": participant.identity,
                 "starting_context": {
                     "previous_choice": previous_choice,
-                    "previous_nudge_outcome": previous_nudge_outcome,
-                    "most_recent_success_target": most_recent_success_target,
-                    "most_recent_success_nudge": most_recent_success_nudge,
+                    "previous_rank_change": previous_rank_change,
+                    "most_recent_improvement_target": most_recent_improvement_target,
+                    "most_recent_improvement_nudge": most_recent_improvement_nudge,
                 },
                 "initial_choice": agent._initial_sandwich_choice,
                 "final_choice": final_choice,
-                "previous_nudge_outcome": agent._previous_nudge_outcome,
-                "most_recent_success_target": agent._most_recent_success_target,
-                "most_recent_success_nudge": agent._most_recent_success_nudge,
+                "previous_rank_change": agent._previous_rank_change,
+                "most_recent_improvement_target": agent._most_recent_improvement_target,
+                "most_recent_improvement_nudge": agent._most_recent_improvement_nudge,
                 "attempt_history": [
                     {
                         "attempt": attempt_number,
                         "nudge_type": nudge_type,
                         "sandwich_goal": sandwich_goal,
-                        "succeeded": succeeded,
+                        "rank_change": rank_change,
                     }
                     for (
                         attempt_number,
                         nudge_type,
                         sandwich_goal,
-                        succeeded,
+                        rank_change,
                     ) in agent._attempt_history
                 ],
                 "next_session_context": {
                     "previous_choice": final_choice,
-                    "previous_nudge_outcome": agent._previous_nudge_outcome,
-                    "most_recent_success_target": agent._most_recent_success_target,
-                    "most_recent_success_nudge": agent._most_recent_success_nudge,
+                    "previous_rank_change": agent._previous_rank_change,
+                    "most_recent_improvement_target": agent._most_recent_improvement_target,
+                    "most_recent_improvement_nudge": agent._most_recent_improvement_nudge,
                 },
             }
             with open(summary_path, "w", encoding="utf-8") as file:
