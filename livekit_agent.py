@@ -32,8 +32,8 @@ from contextual_bandit import (
     NUDGE_TYPES,
     SANDWICH_RANKING,
     SANDWICH_GOALS,
-    ContextualCombinatorialThompsonSampling,
 )
+from participant_state import load_participant_state, save_session_summary
 
 
 # lms server start and lk agent dev --dev livekit_agent.py
@@ -164,9 +164,6 @@ openai_client = openai.AsyncClient(
 llm_client = LLM(
     client=openai_client,
     model=LMSTUDIO_MODEL,
-)
-ccb_policy = ContextualCombinatorialThompsonSampling(
-    state_path=Path(__file__).resolve().parent / ".ccb_rank_difference_state.json"
 )
 
 # TURN ON LM STUDIO FIRST
@@ -500,39 +497,19 @@ async def entrypoint(ctx: JobContext):
     participant = await ctx.wait_for_participant()
     print(f"Participant joined: {participant.identity}")
     try:
-        participant_metadata = json.loads(participant.metadata or "{}")
+        metadata = json.loads(participant.metadata or "{}")
     except (json.JSONDecodeError, TypeError):
-        participant_metadata = {}
-    if not isinstance(participant_metadata, dict):
-        participant_metadata = {}
-    previous_choice = participant_metadata.get("previous_choice")
-    if previous_choice not in SANDWICH_GOALS:
-        previous_choice = None
-    previous_rank_change = participant_metadata.get("previous_rank_change")
-    maximum_rank_change = len(SANDWICH_RANKING) - 1
-    if (
-        isinstance(previous_rank_change, bool)
-        or not isinstance(previous_rank_change, int)
-        or not -maximum_rank_change <= previous_rank_change <= maximum_rank_change
-    ):
-        previous_rank_change = None
-    most_recent_improvement_target = participant_metadata.get(
-        "most_recent_improvement_target"
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+
+    participant_state = load_participant_state(
+        participant,
+        metadata,
+        Path(__file__).resolve().parent / "participant_states",
     )
-    if most_recent_improvement_target not in SANDWICH_GOALS:
-        most_recent_improvement_target = None
-    most_recent_improvement_nudge = participant_metadata.get(
-        "most_recent_improvement_nudge"
-    )
-    if most_recent_improvement_nudge not in NUDGE_TYPES:
-        most_recent_improvement_nudge = None
-    print(
-        "Participant previous context:",
-        previous_choice,
-        previous_rank_change,
-        most_recent_improvement_target,
-        most_recent_improvement_nudge,
-    )
+    context = participant_state.context
+    print("Participant previous context:", *context.values())
 
     def on_track_subscribed(track, publication, participant):
         print(
@@ -586,11 +563,8 @@ async def entrypoint(ctx: JobContext):
     summary_path = transcript_dir / f"session_{timestamp}.json"
     agent = SustainabilityVoiceAgent(
         robot_queue,
-        ccb_policy,
-        previous_choice=previous_choice,
-        previous_rank_change=previous_rank_change,
-        most_recent_improvement_target=most_recent_improvement_target,
-        most_recent_improvement_nudge=most_recent_improvement_nudge,
+        participant_state.policy,
+        **participant_state.context,
     )
 
     transcript_saved = False
@@ -635,12 +609,7 @@ async def entrypoint(ctx: JobContext):
 
             summary = {
                 "participant_identity": participant.identity,
-                "starting_context": {
-                    "previous_choice": previous_choice,
-                    "previous_rank_change": previous_rank_change,
-                    "most_recent_improvement_target": most_recent_improvement_target,
-                    "most_recent_improvement_nudge": most_recent_improvement_nudge,
-                },
+                "starting_context": dict(context),
                 "initial_choice": agent._initial_sandwich_choice,
                 "final_choice": final_choice,
                 "previous_rank_change": agent._previous_rank_change,
@@ -648,17 +617,12 @@ async def entrypoint(ctx: JobContext):
                 "most_recent_improvement_nudge": agent._most_recent_improvement_nudge,
                 "attempt_history": [
                     {
-                        "attempt": attempt_number,
-                        "nudge_type": nudge_type,
-                        "sandwich_goal": sandwich_goal,
+                        "attempt": attempt,
+                        "nudge_type": nudge,
+                        "sandwich_goal": goal,
                         "rank_change": rank_change,
                     }
-                    for (
-                        attempt_number,
-                        nudge_type,
-                        sandwich_goal,
-                        rank_change,
-                    ) in agent._attempt_history
+                    for attempt, nudge, goal, rank_change, _ in agent._attempt_history
                 ],
                 "next_session_context": {
                     "previous_choice": final_choice,
@@ -667,8 +631,16 @@ async def entrypoint(ctx: JobContext):
                     "most_recent_improvement_nudge": agent._most_recent_improvement_nudge,
                 },
             }
-            with open(summary_path, "w", encoding="utf-8") as file:
-                json.dump(summary, file, indent=2)
+
+            snapshot_path = save_session_summary(
+                participant_state,
+                participant.identity,
+                timestamp,
+                summary,
+                summary_path,
+            )
+
+            print("Participant context saved to:", snapshot_path)
 
             transcript_saved = True
 
@@ -694,25 +666,3 @@ async def entrypoint(ctx: JobContext):
 
         save_transcript()
         robot_sender_task.cancel()
-
-    await session.start(
-        room=ctx.room,
-        agent=agent,
-        room_options=room_io.RoomOptions(
-            audio_input=True,
-            audio_output=False,
-            text_output=True,
-        ),
-    )
-
-    print("AI Agent Started - LiveKit + Whisper STT + LMStudio")
-
-
-if __name__ == "__main__":
-    cli.run_app(
-        WorkerOptions(
-            entrypoint_fnc=entrypoint,
-            job_memory_warn_mb=2000,
-            num_idle_processes=1,
-        )
-    )

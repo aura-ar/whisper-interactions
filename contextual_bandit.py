@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 
+import hashlib
+import json
 import math
 import os
+import re
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -686,3 +689,23 @@ class ContextualCombinatorialThompsonSampling:
 
         # Public count should match the reconstructed numerical observation count.
         self.observation_count = len(self._observations)
+
+
+def participant_state_directory(
+    experimental_id: str | int,
+    base_directory: Path,
+) -> Path:
+    """Return a stable, filesystem-safe directory for one participant."""
+
+    identifier = str(experimental_id).strip()
+    if not identifier:
+        raise ValueError("experimental_id must not be empty")
+
+    safe_identifier = re.sub(r"[^A-Za-z0-9_-]+", "_", identifier).strip("_")
+    if not safe_identifier:
+        safe_identifier = "participant"
+
+    identifier_hash = hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:8]
+    directory = base_directory / f"{safe_identifier}-{identifier_hash}"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory

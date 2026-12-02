@@ -1,0 +1,10 @@
+{
+  "model": "gaussian-linear-rank-difference-v1",
+  "nudge_types": ["Social Influence", "Warning", "Anchoring"],
+  "sandwich_goals": ["BLT", "Egg & Watercress", "Chicken & Bacon", "Cheese & Red Onion", "Prawn Mayo"],
+  "sandwich_ranking": ["Prawn Mayo", "Cheese & Red Onion", "Chicken & Bacon", "Egg & Watercress", "BLT"],
+  "prior_precision": 1.0,
+  "reward_noise_variance": 1.0,
+  "feature_dimension": 1920,
+  "observations": []
+}

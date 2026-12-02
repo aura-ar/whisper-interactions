@@ -13,6 +13,7 @@ from contextual_bandit import (
     NUDGE_TYPES,
     SANDWICH_GOALS,
     ContextualCombinatorialThompsonSampling,
+    participant_state_directory,
 )
 
 
@@ -204,3 +205,16 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
                 ContextualCombinatorialThompsonSampling(
                     state_path=state_path,
                 )
+
+    def test_participant_state_directory_is_stable_and_safe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base_directory = Path(directory)
+            first = participant_state_directory("P001", base_directory)
+            second = participant_state_directory("P001", base_directory)
+
+            self.assertEqual(first, second)
+            self.assertTrue(first.is_dir())
+            self.assertTrue(first.name.startswith("P001-"))
+
+        with self.assertRaisesRegex(ValueError, "must not be empty"):
+            participant_state_directory("  ", base_directory)
