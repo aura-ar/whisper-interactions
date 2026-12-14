@@ -39,19 +39,55 @@ and selects the action with the highest sampled expected rank-change reward.
 Nudges and goals may repeat across attempts, and the participant's current
 choice is tracked as context.
 
-The sample action groups are Social Influence, Warning, and Anchoring; and
+Inspect current persisted shared-bandit uncertainty with
+`python uncertainty_report.py` (no arguments). The report shows its observation
+count and posterior mean rank-change estimates with 95% credible intervals for
+each nudge-target action under a neutral baseline context. It does not read
+participant IDs, session transcripts, or decision summaries. Uncertainty is
+specific to the evaluated context and action.
+
+The sample action groups are Social Influence, Warning, Anchoring, Default, and Emotional; and
 BLT, Egg & Watercress, Chicken & Bacon, Cheese & Red Onion, Prawn Mayo. The model uses a standard-normal coefficient prior
-(`prior_precision=1.0`) and unit reward-noise variance. It stores structured
-attempt contexts, actions, and rank-change rewards locally in
-`.ccb_rank_difference_state.json`, separate from the previous binary model
-state. It does not store raw transcript text or include participant-level
-random effects.
+`prior_precision=1.0`) and unit reward-noise variance. It stores structured
+attempt contexts, actions, and rank-change rewards from all participants in
+`.ccb_shared_bandit_state.json`. Participant choice context remains separate
+from the shared model. It does not store raw transcript text or include
+participant-level random effects.
 
 This is a prototype: it recognizes sandwich choices by matching those sample
 names in the transcript and enters the flow after the agent asks about weekend
 plans. Replace the sample actions, context features, and transition detection
 when the menu and conversation design are finalized. Nudge wording is
 constrained not to invent social proof, warnings, or product claims.
+
+### Attendance-based opening prompts
+
+Each participant's persisted context includes `session_count`, which counts
+completed sessions whose summary was successfully saved. The agent derives the
+current session number as `session_count + 1` and adds the matching prompt to
+its initial LLM system instructions. It does not re-read transcripts or ask the
+LLM to infer attendance.
+
+Edit `session1prompt` through `session6prompt` in `livekit_agent.py` to change
+the wording for each session. Sessions after the sixth use `session3prompt`.
+Invalid or missing counts are treated as zero.
+
+The participant context also retains `participant_name`, `hobby`, and
+`weekend_plans`. After the conversation ends, the local LLM extracts these
+details from the complete transcript, without delaying live turns or nudges.
+From the second session onward, profile values are inserted into the
+attendance-based opening prompt, with missing values marked unknown and past
+hobby and weekend plans marked as potentially outdated.
+If extraction fails, the error is logged and existing profile values remain
+unchanged. Extraction has a 120-second deadline, and the worker allows extra
+shutdown time for it to finish.
+The LLM interprets the conversation and supplies a relevant participant quote
+for each profile value. Quotes not found in a participant reply are rejected;
+the relevance of a quote to its field is determined by the LLM.
+
+Each transcript JSON is the per-session history. Participant state keeps only
+`latest_context.json` as the compact context used to resume a later session;
+separate timestamped context snapshots are not written.
 
 ## Technologies Used
 

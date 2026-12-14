@@ -1,4 +1,5 @@
 import dataclasses
+import asyncio
 import logging
 import os
 import time
@@ -31,6 +32,7 @@ class WhisperOptions:
 
 _SHARED_MODEL = None
 _MODEL_LOCK = threading.Lock()
+_INFERENCE_LOCK = threading.Lock()
 
 
 class WhisperSTT(stt.STT):
@@ -137,25 +139,11 @@ class WhisperSTT(stt.STT):
 
             start_time = time.time()
 
-            segments, info = self._model.transcribe(
+            full_text = await asyncio.to_thread(
+                self._transcribe_audio,
                 audio_float32,
-                language=options.language,
-                beam_size=1,
-                best_of=1,
-                temperature=0.0,
-                vad_filter=False,
-                condition_on_previous_text=False,
-                compression_ratio_threshold=2.4,
-                log_prob_threshold=-1.0,
-                no_speech_threshold=0.55,
+                options.language,
             )
-
-            segments_list = list(segments)
-            full_text = " ".join(
-                segment.text.strip()
-                for segment in segments_list
-                if segment.text.strip()
-            ).strip()
 
             elapsed = time.time() - start_time
             logger.info("Whisper STT completed in %.2fs. Text: %s", elapsed, full_text)
@@ -173,6 +161,29 @@ class WhisperSTT(stt.STT):
         except Exception as e:
             logger.exception("Whisper STT error: %s", e)
             raise APIConnectionError() from e
+
+    def _transcribe_audio(self, audio_float32, language):
+        # faster-whisper performs inference while its segment iterator is consumed.
+        # Keep both operations off the event loop and serialize access to the shared model.
+        with _INFERENCE_LOCK:
+            segments, _ = self._model.transcribe(
+                audio_float32,
+                language=language,
+                beam_size=1,
+                best_of=1,
+                temperature=0.0,
+                vad_filter=False,
+                condition_on_previous_text=False,
+                compression_ratio_threshold=2.4,
+                log_prob_threshold=-1.0,
+                no_speech_threshold=0.55,
+            )
+            return " ".join(
+                segment.text.strip()
+                for segment in segments
+                if segment.text.strip()
+            ).strip()
+
     def __del__(self):
         # Best-effort cleanup for memory pressure after a transcription object is
         # destroyed, without preventing the shared global model from staying warm.

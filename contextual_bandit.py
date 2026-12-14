@@ -23,7 +23,7 @@ import numpy as np
 
 # Possible nudges.  These values must stay consistent with the live agent and
 # with any persisted policy state.
-NUDGE_TYPES = ("Social Influence", "Warning", "Anchoring")
+NUDGE_TYPES = ("Social Influence", "Warning", "Anchoring", "Default", "Emotional")
 
 # Possible sandwich goals.  This tuple controls both action generation and
 # one-hot context/action feature encoding.
@@ -130,25 +130,14 @@ class ContextualCombinatorialThompsonSampling:
         self.reward_noise_variance = reward_noise_variance
 
         # _context_dimension is the number of numeric slots used to encode only
-        # the customer/conversation state.  Its segments encode:
-        # 1) constant intercept; 2) initial choice; 3) last successful nudge;
-        # 4) attempt number; 5) previous choice; 6) fixed attempt-history slots;
-        # 7) whether a previous rank change exists and its normalized value;
-        # 8) the most recent successful improvement target.
+        # the customer/conversation state.  It contains:
+        # 1) constant intercept; 2) initial choice; 3) fixed attempt-history slots.
         self._context_dimension = (
             1
             + len(sandwich_goals)
             + 1
-            + len(nudge_types)
-            + 1
-            + 4
-            + len(sandwich_goals)
-            + 2
             + MAX_NUDGES
             * (1 + len(nudge_types) + len(sandwich_goals) + 1 + len(sandwich_goals) + 1)
-            + 2
-            + len(sandwich_goals)
-            + 1
         )
 
         # The final feature vector contains the context, the context interacting
@@ -246,7 +235,7 @@ class ContextualCombinatorialThompsonSampling:
         # observations needed to update the linear Gaussian posterior.
         self._observations.append((features, reward))
 
-        # Keep a JSON-friendly event record for later saves and debugging.
+        # Keep a JSON-friendly event record for later re-saving unchanged.
         self._events.append(
             {
                 "decision_id": decision.decision_id,
@@ -285,20 +274,31 @@ class ContextualCombinatorialThompsonSampling:
         *,
         samples: int = 200,
     ) -> tuple[float, float, float]:
-        """Return posterior mean and central 95% interval for a candidate reward."""
+        """Return the posterior mean and exact central 95% reward interval.
 
-        # Use at least two samples so np.quantile has a meaningful range.
+        ``samples`` remains accepted for compatibility. The Gaussian interval is
+        calculated analytically, without consuming the policy RNG.
+        """
+
+        # Preserve validation for callers of the previous sampling-based API.
         if samples < 2:
             raise ValueError("samples < 2: cannot calculate a posterior interval")
 
-        # Draw several coefficient vectors, then apply each vector to the same
-        # context/action feature vector.  The resulting array is reward uncertainty.
-        parameter_samples = self._sample_parameters(samples)
-        rewards = self._features(context, action) @ parameter_samples
+        features = self._features(context, action)
+        posterior_mean, observed_features, cholesky = self._posterior()
+        mean = float(features @ posterior_mean)
+        variance = float(features @ features) / self.prior_precision
 
-        # Quantiles define the central 95% probability interval.
-        lower, upper = np.quantile(rewards, (0.025, 0.975))
-        return float(np.mean(rewards)), float(lower), float(upper)
+        if len(observed_features):
+            projected_features = observed_features @ features
+            whitened_features = np.linalg.solve(cholesky, projected_features)
+            variance -= float(whitened_features @ whitened_features) / (
+                self.prior_precision**2 * self.reward_noise_variance
+            )
+
+        standard_deviation = math.sqrt(max(variance, 0.0))
+        margin = 1.959963984540054 * standard_deviation
+        return mean, mean - margin, mean + margin
 
     def posterior_mean_reward(
         self,
@@ -314,12 +314,12 @@ class ContextualCombinatorialThompsonSampling:
     def _candidates(self, context: dict[str, Any]) -> list[BanditAction]:
         """Create the Cartesian product of all nudges and sandwich goals."""
 
-        # The context argument is deliberately unused because candidate availability
-        # is currently the same for every conversation state.
+        previous_choice = context.get("previous_choice")
         return [
             BanditAction(nudge_type, sandwich_goal)
             for nudge_type in self.nudge_types
             for sandwich_goal in self.sandwich_goals
+            if sandwich_goal != previous_choice
         ]
 
     def _predicted_reward(
@@ -455,19 +455,17 @@ class ContextualCombinatorialThompsonSampling:
         )
 
     def _context_features(self, context: dict[str, Any]) -> np.ndarray:
-        """Encode the current conversation state into a fixed-length vector."""
+        """Encode initial choice and attempt history into a fixed-length vector."""
 
-        # All values are NumPy floats in [approximately -1, 1] or simple 0/1 flags.
-        # The fixed dimension lets observations with missing history be compared safely.
         features = np.zeros(self._context_dimension, dtype=np.float64)
         index = 0
 
-        # Segment 1: constant intercept.  It gives the model an always-on baseline term.
+        # Constant intercept.
         features[index] = 1.0
         index += 1
 
-        # Segment 2: initial choice.  Position 0 means unknown/no initial choice;
-        # positions 1 onward correspond to the configured sandwich list.
+        # Initial choice: positions 1 onward correspond to configured sandwiches;
+        # position 0 means unknown/no initial choice.
         initial_choice = context.get("initial_choice")
         initial_choice_index = (
             self.sandwich_goals.index(initial_choice) + 1
@@ -477,37 +475,8 @@ class ContextualCombinatorialThompsonSampling:
         features[index + initial_choice_index] = 1.0
         index += len(self.sandwich_goals) + 1
 
-        # Segment 3: nudge used for the last successful rank improvement, if known.
-        most_recent_improvement_nudge = context.get("most_recent_improvement_nudge")
-        improvement_nudge_index = (
-            self.nudge_types.index(most_recent_improvement_nudge) + 1
-            if most_recent_improvement_nudge in self.nudge_types
-            else 0
-        )
-        features[index + improvement_nudge_index] = 1.0
-        index += len(self.nudge_types) + 1
-
-        # Segment 4: attempt number.  Attempts 1, 2, 3 have dedicated positions;
-        # all later/unknown attempts share the final overflow position.
-        attempt = context.get("attempt")
-        attempt_index = attempt - 1 if attempt in (1, 2, 3) else 3
-        features[index + attempt_index] = 1.0
-        index += 4
-
-        # Segment 5: previous/current choice.  Unknown names get one dedicated
-        # "known-name but outside the list" position; None gets the unknown position.
-        previous_choice = context.get("previous_choice")
-        previous_index = (
-            self.sandwich_goals.index(previous_choice) + 1
-            if previous_choice in self.sandwich_goals
-            else 0 if previous_choice is None else len(self.sandwich_goals) + 1
-        )
-        features[index + previous_index] = 1.0
-        index += len(self.sandwich_goals) + 2
-
-        # Segment 6: fixed attempt-history slots.  Every slot always has the same size,
-        # even when the conversation has fewer attempts, making the feature dimension
-        # stable and preserving chronological order.
+        # Fixed attempt-history slots preserve chronological order.  Each slot
+        # encodes presence, nudge, target, normalized rank change, and result choice.
         attempt_history = context.get("attempt_history", ())
         history_slot_dimension = (
             1
@@ -518,39 +487,29 @@ class ContextualCombinatorialThompsonSampling:
             + 1
         )
         for history_index in range(MAX_NUDGES):
-            # Missing slots are skipped structurally: they do not shift later slots.
             if history_index >= len(attempt_history):
                 index += history_slot_dimension
                 continue
 
-            # Each history entry is (attempt, nudge, sandwich goal, rank change,
-            # choice after attempt).  The first four fields are unpacked below.
             history_entry = attempt_history[history_index]
-            _, nudge_type, sandwich_goal, rank_change = history_entry[:4]
+            attempt, nudge_type, sandwich_goal, rank_change = history_entry[:4]
             choice_after_attempt = history_entry[4] if len(history_entry) > 4 else None
 
-            # A 1 in this slot means that this chronological attempt is present.
             features[index] = 1.0
             index += 1
 
-            # Encode the nudge used in this attempt as a one-hot vector.
             if nudge_type in self.nudge_types:
                 features[index + self.nudge_types.index(nudge_type)] = 1.0
             index += len(self.nudge_types)
 
-            # Encode the sandwich goal selected for that nudge attempt.
             if sandwich_goal in self.sandwich_goals:
                 features[index + self.sandwich_goals.index(sandwich_goal)] = 1.0
             index += len(self.sandwich_goals)
 
-            # Normalize rank change by the largest possible rank difference so values
-            # remain in a comparable scale around [-1, 1].
             maximum_change = max(1, len(self.sandwich_ranking) - 1)
             features[index] = rank_change / maximum_change
             index += 1
 
-            # Encode the participant's resulting choice.  Position 0 represents
-            # unknown/absent; positions 1 onward represent configured sandwiches.
             choice_index = (
                 self.sandwich_goals.index(choice_after_attempt) + 1
                 if choice_after_attempt in self.sandwich_goals
@@ -559,27 +518,6 @@ class ContextualCombinatorialThompsonSampling:
             features[index + choice_index] = 1.0
             index += len(self.sandwich_goals) + 1
 
-        # Segment 7: the previous rank-change status and normalized value.  The flag
-        # distinguishes "no result" from a real zero change (the participant stayed).
-        previous_rank_change = context.get("previous_rank_change")
-        features[index] = float(previous_rank_change is not None)
-        index += 1
-        if previous_rank_change is not None:
-            maximum_change = max(1, len(self.sandwich_ranking) - 1)
-            features[index] = previous_rank_change / maximum_change
-        index += 1
-
-        # Segment 8: the sandwich goal associated with the most recent positive
-        # rank change, if there was an improvement.  Position 0 means none/unknown.
-        most_recent_improvement_target = context.get("most_recent_improvement_target")
-        improvement_target_index = (
-            self.sandwich_goals.index(most_recent_improvement_target) + 1
-            if most_recent_improvement_target in self.sandwich_goals
-            else 0
-        )
-        features[index + improvement_target_index] = 1.0
-
-        # Every required position has now been filled or intentionally left zero.
         return features
 
     def _save(self) -> None:
@@ -595,7 +533,7 @@ class ContextualCombinatorialThompsonSampling:
         # Payload metadata identifies the model and verifies that restored tuples,
         # hyperparameters, and feature dimensions have not changed since saving.
         payload = {
-            "model": "gaussian-linear-rank-difference-v1",
+            "model": "gaussian-linear-rank-difference-v2",
             "nudge_types": self.nudge_types,
             "sandwich_goals": self.sandwich_goals,
             "sandwich_ranking": self.sandwich_ranking,
@@ -636,8 +574,19 @@ class ContextualCombinatorialThompsonSampling:
 
         # The model identifier prevents an old or unrelated state format from being
         # silently interpreted with incompatible formulas.
-        if payload.get("model") != "gaussian-linear-rank-difference-v1":
+        model = payload.get("model")
+        if model == "gaussian-linear-rank-difference-v1":
+            # The v1 layout included extra context fields and is not compatible with
+            # the compact v2 feature vector.  Start its participant with a fresh prior.
+            return
+        if model != "gaussian-linear-rank-difference-v2":
             raise ValueError("Saved CCB state uses an incompatible model")
+
+        # States saved before Default and Emotional were added use the old three-
+        # nudge layout.  Its feature dimensions cannot represent the expanded
+        # action set, so migrate it safely by starting from a fresh prior.
+        if tuple(payload["nudge_types"]) == ("Social Influence", "Warning", "Anchoring"):
+            return
 
         # Every structural setting must exactly match so restored feature vectors
         # occupy the same indexes and observation rewards keep the same meaning.

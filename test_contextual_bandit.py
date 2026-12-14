@@ -4,6 +4,7 @@
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +16,7 @@ from contextual_bandit import (
     ContextualCombinatorialThompsonSampling,
     participant_state_directory,
 )
+from participant_state import load_participant_state, save_session_profile, save_session_summary
 
 
 class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
@@ -46,6 +48,18 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
         self.assertEqual(policy.rank_change("Chicken & Bacon", "Prawn Mayo"), -2)
         self.assertEqual(policy.rank_change("Prawn Mayo", "BLT"), 4)
 
+    def test_candidates_exclude_participants_current_choice(self):
+        policy = ContextualCombinatorialThompsonSampling()
+
+        candidates = policy._candidates(
+            {"previous_choice": "Egg & Watercress"}
+        )
+
+        self.assertTrue(candidates)
+        self.assertTrue(
+            all(action.sandwich_goal != "Egg & Watercress" for action in candidates)
+        )
+
     def test_posterior_reward_interval_contains_mean(self):
         policy = ContextualCombinatorialThompsonSampling(random_seed=4)
         context = {"attempt": 1, "previous_choice": "BLT"}
@@ -59,6 +73,46 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
 
         self.assertLessEqual(lower, mean)
         self.assertLessEqual(mean, upper)
+
+    def test_posterior_interval_does_not_change_future_sampling(self):
+        monitored = ContextualCombinatorialThompsonSampling(random_seed=14)
+        unmonitored = ContextualCombinatorialThompsonSampling(random_seed=14)
+        context = {"attempt": 1, "previous_choice": "BLT"}
+        action = BanditAction("Warning", "Chicken & Bacon")
+
+        monitored.posterior_reward_interval(context, action)
+
+        monitored_decision = monitored.select(context)
+        unmonitored_decision = unmonitored.select(context)
+
+        self.assertEqual(monitored_decision.action, unmonitored_decision.action)
+        self.assertEqual(
+            monitored_decision.sampled_reward,
+            unmonitored_decision.sampled_reward,
+        )
+
+    def test_posterior_interval_matches_samples_after_observation(self):
+        policy = ContextualCombinatorialThompsonSampling(
+            nudge_types=("Test",),
+            sandwich_goals=("Goal",),
+            sandwich_ranking=("Goal",),
+            random_seed=22,
+        )
+        context = {"attempt": 1}
+        decision = policy.select(context)
+        policy.observe(decision, rank_change=0)
+
+        mean, lower, upper = policy.posterior_reward_interval(
+            context,
+            decision.action,
+        )
+        sampled_parameters = policy._sample_parameters(15000)
+        sampled_rewards = policy._features(context, decision.action) @ sampled_parameters
+        sampled_lower, sampled_upper = np.quantile(sampled_rewards, (0.025, 0.975))
+
+        self.assertAlmostEqual(mean, float(np.mean(sampled_rewards)), delta=0.1)
+        self.assertAlmostEqual(lower, float(sampled_lower), delta=0.15)
+        self.assertAlmostEqual(upper, float(sampled_upper), delta=0.15)
 
     def test_context_features_preserve_attempt_order(self):
         policy = ContextualCombinatorialThompsonSampling()
@@ -108,7 +162,7 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
 
         self.assertFalse(np.array_equal(retained_choice, changed_choice))
 
-    def test_previous_choice_is_encoded_in_context(self):
+    def test_previous_choice_is_not_encoded_in_context(self):
         policy = ContextualCombinatorialThompsonSampling()
 
         no_previous_choice = policy._context_features({"attempt": 1})
@@ -116,36 +170,17 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
             {"attempt": 1, "previous_choice": "BLT"}
         )
 
-        self.assertFalse(np.array_equal(no_previous_choice, previous_blt))
+        self.assertTrue(np.array_equal(no_previous_choice, previous_blt))
 
-    def test_previous_rank_change_and_improvement_target_are_encoded(self):
+    def test_initial_choice_is_encoded_in_context(self):
         policy = ContextualCombinatorialThompsonSampling()
-        base_context = {"attempt": 1, "previous_choice": "BLT"}
-        improved_context = {
-            **base_context,
-            "previous_rank_change": 1,
-            "most_recent_improvement_target": "BLT",
-        }
-        worse_context = {
-            **base_context,
-            "previous_rank_change": -1,
-        }
 
-        base_features = policy._context_features(base_context)
-        improved_features = policy._context_features(improved_context)
-        worse_features = policy._context_features(worse_context)
-
-        self.assertFalse(np.array_equal(base_features, improved_features))
-        self.assertFalse(np.array_equal(improved_features, worse_features))
-
-    def test_most_recent_improvement_target_is_encoded(self):
-        policy = ContextualCombinatorialThompsonSampling()
-        no_improvement = policy._context_features({"attempt": 1})
-        improvement = policy._context_features(
-            {"attempt": 1, "most_recent_improvement_target": "Chicken & Bacon"}
+        no_initial_choice = policy._context_features({"attempt": 1})
+        initial_blt = policy._context_features(
+            {"attempt": 1, "initial_choice": "BLT"}
         )
 
-        self.assertFalse(np.array_equal(no_improvement, improvement))
+        self.assertFalse(np.array_equal(no_initial_choice, initial_blt))
 
     def test_decision_retains_attempt_history(self):
         policy = ContextualCombinatorialThompsonSampling(random_seed=3)
@@ -218,3 +253,188 @@ class ContextualCombinatorialThompsonSamplingTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "must not be empty"):
             participant_state_directory("  ", base_directory)
+
+    def test_participants_share_one_bandit_but_keep_separate_contexts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            participants_dir = Path(directory) / "participant_states"
+            first = load_participant_state(
+                SimpleNamespace(identity="room-a"),
+                {"experimental_id": "P001", "previous_choice": "BLT"},
+                participants_dir,
+            )
+            second = load_participant_state(
+                SimpleNamespace(identity="room-b"),
+                {"experimental_id": "P002", "previous_choice": "Prawn Mayo"},
+                participants_dir,
+            )
+
+            self.assertIs(first.policy, second.policy)
+            self.assertNotEqual(first.state_dir, second.state_dir)
+            self.assertEqual(first.context["previous_choice"], "BLT")
+            self.assertEqual(second.context["previous_choice"], "Prawn Mayo")
+
+            decision = first.policy.select(
+                {"attempt": 1, "previous_choice": first.context["previous_choice"]}
+            )
+            first.policy.observe(decision, rank_change=1)
+
+            self.assertEqual(second.policy.observation_count, 1)
+
+    def test_participant_session_count_defaults_and_advances_when_saved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            participants_dir = Path(directory) / "participant_states"
+            participant = SimpleNamespace(identity="room-a")
+            state = load_participant_state(
+                participant,
+                {"experimental_id": "P001"},
+                participants_dir,
+            )
+
+            self.assertEqual(state.context["session_count"], 0)
+            summary = {
+                "starting_context": dict(state.context),
+                "next_session_context": {
+                    "previous_choice": "BLT",
+                    "previous_rank_change": 1,
+                    "most_recent_improvement_target": "BLT",
+                    "most_recent_improvement_nudge": "Warning",
+                    "participant_name": "Ada",
+                    "hobby": "pottery",
+                    "weekend_plans": "visit a gallery",
+                },
+            }
+            summary_path = Path(directory) / "summary.json"
+            latest_context_path = save_session_summary(
+                state,
+                "2026-12-11_13-00-00_000000",
+                summary,
+                summary_path,
+            )
+            self.assertFalse((state.state_dir / "contexts").exists())
+            latest_context = json.loads(
+                latest_context_path.read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                set(latest_context),
+                {"session_timestamp", "next_session_context"},
+            )
+            self.assertEqual(
+                latest_context["next_session_context"],
+                summary["next_session_context"],
+            )
+
+            restored = load_participant_state(
+                participant,
+                {"experimental_id": "P001"},
+                participants_dir,
+            )
+            self.assertEqual(restored.context["session_count"], 1)
+            self.assertEqual(
+                summary["next_session_context"]["session_count"],
+                1,
+            )
+            saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                saved_summary["next_session_context"]["session_count"],
+                1,
+            )
+            self.assertEqual(
+                saved_summary["next_session_context"]["participant_name"],
+                "Ada",
+            )
+            self.assertEqual(
+                saved_summary["next_session_context"]["hobby"],
+                "pottery",
+            )
+            self.assertEqual(
+                saved_summary["next_session_context"]["weekend_plans"],
+                "visit a gallery",
+            )
+
+    def test_invalid_participant_session_count_defaults_to_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            participants_dir = Path(directory) / "participant_states"
+            state = load_participant_state(
+                SimpleNamespace(identity="room-a"),
+                {"experimental_id": "P001", "session_count": True},
+                participants_dir,
+            )
+
+            self.assertEqual(state.context["session_count"], 0)
+
+    def test_participant_profile_is_normalized_and_restored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            participants_dir = Path(directory) / "participant_states"
+            state = load_participant_state(
+                SimpleNamespace(identity="room-a"),
+                {
+                    "experimental_id": "P001",
+                    "participant_name": "  Ada  ",
+                    "hobby": "  pottery  ",
+                    "weekend_plans": "  visit a gallery  ",
+                },
+                participants_dir,
+            )
+
+            self.assertEqual(state.context["participant_name"], "Ada")
+            self.assertEqual(state.context["hobby"], "pottery")
+            self.assertEqual(state.context["weekend_plans"], "visit a gallery")
+
+    def test_transcript_profile_updates_saved_context_without_changing_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            participant = SimpleNamespace(identity="P001")
+            state = load_participant_state(participant, {}, base / "participants")
+            summary_path = base / "summary.json"
+            summary = {
+                "starting_context": dict(state.context),
+                "next_session_context": dict(state.context),
+            }
+            latest_context_path = save_session_summary(
+                state, "first", summary, summary_path
+            )
+            profile = {
+                "participant_name": "Alex",
+                "hobby": "walking",
+                "weekend_plans": "No plans",
+            }
+            save_session_profile(
+                state, "first", summary_path, latest_context_path, profile
+            )
+
+            restored = load_participant_state(participant, {}, base / "participants")
+            self.assertEqual(restored.context["session_count"], 1)
+            for field, value in profile.items():
+                self.assertEqual(restored.context[field], value)
+                self.assertEqual(
+                    json.loads(summary_path.read_text())["next_session_context"][field],
+                    value,
+                )
+
+    def test_late_profile_does_not_replace_newer_session_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            participant = SimpleNamespace(identity="P001")
+            participants_dir = base / "participants"
+            first = load_participant_state(participant, {}, participants_dir)
+            first_summary = base / "first.json"
+            first_latest_context = save_session_summary(
+                first, "first",
+                {"starting_context": dict(first.context),
+                 "next_session_context": dict(first.context)},
+                first_summary,
+            )
+            second = load_participant_state(participant, {}, participants_dir)
+            save_session_summary(
+                second, "second",
+                {"starting_context": dict(second.context),
+                 "next_session_context": dict(second.context)},
+                base / "second.json",
+            )
+            save_session_profile(
+                first, "first", first_summary, first_latest_context,
+                {"participant_name": "Alex", "hobby": None, "weekend_plans": None},
+            )
+            restored = load_participant_state(participant, {}, participants_dir)
+            self.assertEqual(restored.context["session_count"], 2)
+            self.assertIsNone(restored.context["participant_name"])
