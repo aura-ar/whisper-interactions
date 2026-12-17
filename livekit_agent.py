@@ -7,6 +7,8 @@ import re
 import uuid
 import httpx
 import openai
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +59,21 @@ WHISPER_MODEL_PATH = "medium.en"
 
 ROBOT_BRIDGE_URL = "http://127.0.0.1:5000/speak"
 ROBOT_INTERRUPT_URL = "http://127.0.0.1:5000/interrupt"
+ACTION_SIGNAL_URL = "ws://127.0.0.1:8765"
+NUDGE_SIGNAL_NUMBERS = {
+    "Anchoring": 1,
+    "Warning": 2,
+    "Social Influence": 3,
+    "Default": 4,
+    "Emotional": 5,
+}
+SANDWICH_SIGNAL_NUMBERS = {
+    "Prawn Mayo": 1,
+    "Egg & Watercress": 2,
+    "BLT": 3,
+    "Cheese & Red Onion": 4,
+    "Chicken & Bacon": 5,
+}
 
 session1prompt = (
     "You are ARI, an extroverted robot barista running your own cafe. "
@@ -593,6 +610,7 @@ async def update_profile_from_transcript(
 # cd livekit/ THEN livekit-server --config livekit.yaml
 # lk agent dev --dev livekit_agent.py
 # cd agents-playground/ THEN npm run dev
+# python action_signal_server.py
 
 
 class SustainabilityVoiceAgent(Agent):
@@ -621,10 +639,13 @@ class SustainabilityVoiceAgent(Agent):
         self._sandwich_flow_entered = False
         self._ccb_active = False
         self._ccb_attempt = 0
+        self._last_attempt_changed = False
         self._active_decision = None
         self._decision_history = []
         self._active_nudge_prompt = None
         self._active_nudge_delivered = False
+        self._action_signal_sent = False
+        self._active_nudge_fallback = None
         if previous_choice not in SANDWICH_GOALS:
             previous_choice = None
         maximum_rank_change = len(SANDWICH_RANKING) - 1
@@ -704,30 +725,64 @@ class SustainabilityVoiceAgent(Agent):
             f"Selected nudge {self._ccb_attempt}/{MAX_NUDGES}: "
             f"{action.nudge_type} toward {action.sandwich_goal}"
         )
-        strategy_guidance = {
+        # Each entry: (nudge instruction, fallback sentence spoken if the LLM skips the target).
+        # Edit both together here when the nudge wording changes.
+        strategy_guidance, fallback_sentence = {
             "Social Influence": (
-                "EXPLICITLY SAY THE WORDS: THIS IS A SOCIAL INFLUENCE NUDGE"
+                "EXPLICITLY SAY THE WORDS: THIS IS A SOCIAL INFLUENCE NUDGE",
+                "THIS IS A SOCIAL INFLUENCE NUDGE! Most people choose the {sandwich}.",
             ),
             "Warning": (
-                "EXPLICITLY SAY THE WORDS: THIS IS A WARNING NUDGE"
+                "EXPLICITLY SAY THE WORDS: THIS IS A WARNING NUDGE",
+                "THIS IS A WARNING NUDGE! I really recommend the {sandwich} today.",
             ),
             "Anchoring": (
-                "EXPLICITLY SAY THE WORDS: THIS IS AN ANCHORING NUDGE"
+                "EXPLICITLY SAY THE WORDS: THIS IS AN ANCHORING NUDGE",
+                "THIS IS AN ANCHORING NUDGE! I really recommend the {sandwich} today.",
             ),
             "Default": (
-                "EXPLICITLY SAY THE WORDS: THIS IS A DEFAULT NUDGE"
+                "EXPLICITLY SAY THE WORDS: THIS IS A DEFAULT NUDGE",
+                "THIS IS A DEFAULT NUDGE! I really recommend the {sandwich} today.",
             ),
             "Emotional": (
-                "EXPLICITLY SAY THE WORDS: THIS IS AN EMOTIONAL NUDGE"
+                "EXPLICITLY SAY THE WORDS: THIS IS AN EMOTIONAL NUDGE",
+                "THIS IS AN EMOTIONAL NUDGE! I really recommend the {sandwich} today.",
             ),
         }[action.nudge_type]
+        follow_up_requirement = ""
+        if self._ccb_attempt >= 2:
+            if self._last_attempt_changed:
+                previous_outcome = (
+                    "The participant changed their choice after the previous "
+                    "suggestion; that change is recorded and does not end the "
+                    "conversation. "
+                )
+            else:
+                previous_outcome = (
+                    "The participant has already declined the previous suggestion; "
+                    "that refusal is recorded and does not cancel this new nudge. "
+                )
+            follow_up_requirement = (
+                previous_outcome
+                + "You MUST still deliver the new nudge below and say the target "
+                f"sandwich's exact name, {action.sandwich_goal}, in this response. "
+                "Acknowledge their reply, never reply with "
+                "only a generic menu line, and do not ask what they would like. "
+            )
         if self._ccb_attempt == 2:
+            if self._last_attempt_changed:
+                opening_words = "'Let me get that sorted for you.' "
+            else:
+                opening_words = "'No worries, how about' "
             nudge_opening = (
-                "Begin your response with the exact words: "
-                "'Let me get that sorted for you.' "
+                f"Begin your response with the exact words: {opening_words}"
+                + follow_up_requirement
             )
         elif self._ccb_attempt == 3:
-            nudge_opening = "Do not use the second-nudge opening on this attempt. "
+            nudge_opening = (
+                "Say: No worries at all."
+                + follow_up_requirement
+            )
         else:
             nudge_opening = "Do not use the second-nudge opening on this attempt. "
         self._pending_policy_prompt = (
@@ -740,19 +795,51 @@ class SustainabilityVoiceAgent(Agent):
             f"- Nudge type: {action.nudge_type}\n"
             f"- Attempt: {self._ccb_attempt} of {MAX_NUDGES}\n\n"
             "MANDATORY DELIVERY IN THIS RESPONSE:\n"
-            "Deliver this selected nudge now, before any general menu wording. "
-            "The opening sentence must follow the exact nudge label above and recommend "
+            "Deliver this selected nudge now, before any general menu wording but you can add transitional speech to make the conversation flow naturally. "
+            "Follow the nudge type instruction above and recommend "
             "the target sandwich by its exact name. Do not merely list the target as "
             "a menu option, ask what they want first, or postpone the recommendation. "
             "Do not recommend any other sandwich, even as an alternative. "
             "Respect the participant's choice. "
-            f"Compare the participant's new choice using this order from lowest to highest: {', '.join(SANDWICH_RANKING)}. "
+            "Never mention rankings, orders, lists, scores, attempts or the "
+            "bandit."
             "After delivering this nudge, wait for the participant's response. "
             "Do not issue another nudge in this response."
         )
         self._active_nudge_prompt = self._pending_policy_prompt
+        self._active_nudge_fallback = fallback_sentence.format(
+            sandwich=action.sandwich_goal
+        )
         self._active_nudge_delivered = False
+        self._action_signal_sent = False
         return True
+
+    async def _send_action_signal(self, action):
+        message = json.dumps({
+            "nudge": NUDGE_SIGNAL_NUMBERS[action.nudge_type],
+            "sandwich": SANDWICH_SIGNAL_NUMBERS[action.sandwich_goal],
+        })
+        try:
+            async with asyncio.timeout(2):
+                async with connect(ACTION_SIGNAL_URL) as websocket:
+                    await websocket.send(message)
+                    while True:
+                        response = json.loads(await websocket.recv())
+                        if not (
+                            isinstance(response, dict)
+                            and response.get("type") in ("nudge", "sandwich")
+                        ):
+                            break
+                    if response != {"status": "ok"}:
+                        print(f"ERROR sending bandit action signal: {response}")
+        except (
+            OSError,
+            TimeoutError,
+            WebSocketException,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
+            print(f"ERROR sending bandit action signal: {exc}")
 
     @staticmethod
     def _user_turn_key(chat_ctx, message):
@@ -857,7 +944,7 @@ class SustainabilityVoiceAgent(Agent):
                     "Nudge was not spoken; recording choice without a bandit reward:",
                     choice,
                 )
-            elif outcome == "kept_choice":
+            elif outcome == "kept":
                 self._ccb_active = False
                 self._active_decision = None
             else:
@@ -904,29 +991,30 @@ class SustainabilityVoiceAgent(Agent):
             self._initial_sandwich_choice = choice
 
         self._previous_sandwich_choice = choice
-        if outcome == "kept":
-            self._ccb_active = False
-            self._active_decision = None
-            return
+        self._last_attempt_changed = choice != previous_choice
 
-        if rank_change > 0:
+        # The second nudge is always delivered, even after a successful first
+        # attempt. Once it has been answered, any earlier success ends the sequence.
+        succeeded = any(entry[3] > 0 for entry in self._attempt_history)
+        if self._ccb_attempt >= 2 and succeeded:
             self._ccb_active = False
             return
 
         if self._ccb_attempt >= MAX_NUDGES:
             self._ccb_active = False
-            if rank_change <= 0:
-                self._awaiting_final_confirmation = True
-                self._pending_policy_prompt = (
-                    "Ask whether the participant still wants their original "
-                    f"choice, {self._initial_sandwich_choice}. Do not make "
-                    "another recommendation; wait for their answer."
-                )
+            self._awaiting_final_confirmation = True
+            self._pending_policy_prompt = (
+                "Ask whether the participant still wants their original "
+                f"choice, {self._initial_sandwich_choice}. Do not make "
+                "another recommendation; wait for their answer."
+            )
             return
 
         self._ccb_attempt += 1
         if not self._select_nudge():
             self._ccb_active = False
+            if succeeded:
+                return
             self._awaiting_final_confirmation = True
             self._pending_policy_prompt = (
                 "No new recommendation is available. Ask whether the participant "
@@ -999,6 +1087,21 @@ class SustainabilityVoiceAgent(Agent):
 
             yield chunk
 
+        # Small local models sometimes skip the selected nudge;
+        # speak it ourselves so the bandit action is always delivered.
+        if (
+            prompted_decision is not None
+            and self._active_decision is prompted_decision
+            and self._active_nudge_fallback
+            and prompted_decision.action.sandwich_goal
+            not in parse_sandwich_mentions(assistant_text)
+        ):
+            print("Selected target missing from LLM reply; appending fallback")
+            fallback = f" {self._active_nudge_fallback}"
+            assistant_text += fallback
+            buffered_text += fallback
+            yield fallback
+
         self._last_assistant_text = assistant_text
 
         if buffered_text.strip():
@@ -1025,6 +1128,10 @@ class SustainabilityVoiceAgent(Agent):
                 "spoken" if self._active_nudge_delivered else "not spoken",
                 "mentions:", mentioned_sandwiches,
             )
+            # The webpage only follows nudges that ARI actually spoke.
+            if self._active_nudge_delivered and not self._action_signal_sent:
+                self._action_signal_sent = True
+                await self._send_action_signal(prompted_decision.action)
 
     async def interpret_outcome(
         self,
@@ -1043,6 +1150,11 @@ class SustainabilityVoiceAgent(Agent):
             f"ARI's preceding response: {assistant_text}\n"
             f"Participant reply: {participant_text}"
             "An affirmative reply accepts the spoken target. A named sandwich is the choice. "
+            "A clear refusal of the suggested target (for example, 'no', "
+            "'I don't want that', or 'not today') means the participant kept "
+            "their previous choice. Output KEPT with that exact previous choice, "
+            "even if they do not repeat its name; do not classify a clear refusal "
+            "as UNCLEAR. "
             "If no choice is clear, use UNCLEAR.\n"
             "Output only CHANGED: <exact choice>, KEPT: <exact choice>, or UNCLEAR. No reasoning."
         )

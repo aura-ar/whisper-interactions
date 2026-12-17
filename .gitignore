@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .env
 .ccb_state.json
+.ccb_shared_bandit_state.json
 .cache/
 models/
 *.exe
@@ -15,3 +16,5 @@ package-lock.json.bak
 venv
 .python-version
 livekit
+transcripts/
+participant_states/

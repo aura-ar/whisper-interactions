@@ -39,6 +39,43 @@ and selects the action with the highest sampled expected rank-change reward.
 Nudges and goals may repeat across attempts, and the participant's current
 choice is tracked as context.
 
+### Action signal server
+
+Start the local WebSocket server in a separate terminal before the LiveKit agent:
+
+```text
+python action_signal_server.py
+```
+
+The server listens on `ws://127.0.0.1:8765` and prints one JSON object for
+each selected action, for example `{"nudge": 2, "sandwich": 3}`. Numbers
+are one-based and use these fixed mappings:
+
+| Number | Nudge | Sandwich | Sandwich alias |
+| --- | --- | --- | --- |
+| 1 | Anchoring | Prawn Mayo | `prawn` |
+| 2 | Warning | Egg & Watercress | `egg` |
+| 3 | Social Influence | BLT | `blt` |
+| 4 | Default | Cheese & Red Onion | `cheese` |
+| 5 | Emotional | Chicken & Beechwood Smoked Bacon | `chicken` |
+
+The bandit's existing `Chicken & Bacon` action maps to sandwich 5. The agent
+sends numbers; the server also accepts the sandwich aliases above and prints
+them as their corresponding numbers.
+
+The webpage must connect to `ws://localhost:8765` before an action is selected.
+The server broadcasts two messages to connected clients: first
+`{"type": "sandwich", "value": 4}`, then
+`{"type": "nudge", "value": 3}` (with the selected numbers). The webpage
+must save the sandwich selection before navigating to the nudge page and restore
+its highlight after navigation. Messages are not replayed to new connections.
+
+The server acknowledges valid messages with `{"status": "ok"}` and responds
+to invalid messages with an `error` field. It logs a warning if no other client
+is connected. An acknowledgement does not confirm that a webpage processed the
+messages. If the server is unavailable or rejects a signal, the agent logs the
+error and continues the conversation; signals are not queued or retried.
+
 Inspect current persisted shared-bandit uncertainty with
 `python uncertainty_report.py` (no arguments). The report shows its observation
 count and posterior mean rank-change estimates with 95% credible intervals for
