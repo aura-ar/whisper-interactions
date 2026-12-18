@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 
 from websockets.asyncio.server import broadcast, serve
 
@@ -56,8 +57,9 @@ async def handle_connection(websocket):
 
 
 async def main():
-    async with serve(handle_connection, "127.0.0.1", 8765):
-        print("Action signal server listening on ws://127.0.0.1:8765", flush=True)
+    host = os.environ.get("ACTION_SIGNAL_HOST", "10.68.0.128")
+    async with serve(handle_connection, host, 8765):
+        print(f"Action signal server listening on ws://{host}:8765", flush=True)
         await asyncio.Future()
 
 

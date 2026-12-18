@@ -41,13 +41,13 @@ choice is tracked as context.
 
 ### Action signal server
 
-Start the local WebSocket server in a separate terminal before the LiveKit agent:
+Start the WebSocket server in a separate terminal before the LiveKit agent:
 
 ```text
 python action_signal_server.py
 ```
 
-The server listens on `ws://127.0.0.1:8765` and prints one JSON object for
+The server listens on `ws://10.68.0.128:8765` by default and prints one JSON object for
 each selected action, for example `{"nudge": 2, "sandwich": 3}`. Numbers
 are one-based and use these fixed mappings:
 
@@ -63,12 +63,35 @@ The bandit's existing `Chicken & Bacon` action maps to sandwich 5. The agent
 sends numbers; the server also accepts the sandwich aliases above and prints
 them as their corresponding numbers.
 
-The webpage must connect to `ws://localhost:8765` before an action is selected.
+The webpage must connect to the server's WebSocket address before an action is
+selected.
 The server broadcasts two messages to connected clients: first
 `{"type": "sandwich", "value": 4}`, then
 `{"type": "nudge", "value": 3}` (with the selected numbers). The webpage
 must save the sandwich selection before navigating to the nudge page and restore
 its highlight after navigation. Messages are not replayed to new connections.
+
+For a webpage on another device on the same Wi-Fi, the server defaults to
+listening on `10.68.0.128:8765`. Start it normally:
+
+```sh
+python action_signal_server.py
+```
+
+Configure the webpage to connect to `ws://10.68.0.128:8765`. If the host
+computer's Wi-Fi IP changes, set `ACTION_SIGNAL_HOST` to its new Wi-Fi IPv4
+address when starting the server. Do not use `localhost` from the other device:
+that refers to the other device itself. Allow TCP port 8765 through the host's
+firewall for the private network only; do not port-forward it to the internet.
+The LiveKit agent uses the same `ACTION_SIGNAL_HOST` value to connect to the
+server. If you change the host IP, set `ACTION_SIGNAL_HOST` for both the server
+and agent processes.
+
+The `agents-playground` page currently has no action-signal WebSocket client,
+so it will need a client added/configured to process these messages. If you also
+want to open the Playground itself on the other device, serve Next.js on the
+network (for example, `npm run dev -- --hostname 0.0.0.0`) and browse to
+`http://<host-ip>:3000`. LiveKit must also be reachable from that device.
 
 The server acknowledges valid messages with `{"status": "ok"}` and responds
 to invalid messages with an `error` field. It logs a warning if no other client

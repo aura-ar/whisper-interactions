@@ -59,7 +59,8 @@ WHISPER_MODEL_PATH = "medium.en"
 
 ROBOT_BRIDGE_URL = "http://127.0.0.1:5000/speak"
 ROBOT_INTERRUPT_URL = "http://127.0.0.1:5000/interrupt"
-ACTION_SIGNAL_URL = "ws://127.0.0.1:8765"
+ACTION_SIGNAL_HOST = os.getenv("ACTION_SIGNAL_HOST", "10.68.0.128")
+ACTION_SIGNAL_URL = f"ws://{ACTION_SIGNAL_HOST}:8765"
 NUDGE_SIGNAL_NUMBERS = {
     "Anchoring": 1,
     "Warning": 2,
